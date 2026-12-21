@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const gzig = @import("gzig");
 
 const HWND = ?*anyopaque;
 
@@ -34,8 +35,6 @@ const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUND: u32 = 2;
 
 const win32 = if (builtin.os.tag == .windows) struct {
-    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn SetProcessWorkingSetSize(hProcess: ?*anyopaque, dwMinimumWorkingSetSize: usize, dwMaximumWorkingSetSize: usize) callconv(.winapi) i32;
     extern "user32" fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) callconv(.winapi) isize;
     extern "user32" fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) callconv(.winapi) isize;
     extern "user32" fn SetWindowPos(
@@ -114,9 +113,7 @@ pub const WindowChrome = struct {
 };
 
 /// Reclaims cold one-time startup pages (D3D11 shader compiler, TLS CA bundle, init scratch)
-/// back to Windows — matching `ctdozlite` Rust's `mem_compact.rs::trim_process_memory`.
+/// back to Windows via GZig's built-in `trimProcessMemory()`.
 pub fn trimWorkingSet() void {
-    if (builtin.os.tag != .windows) return;
-    const max_val: usize = std.math.maxInt(usize);
-    _ = win32.SetProcessWorkingSetSize(win32.GetCurrentProcess(), max_val, max_val);
+    gzig.trimProcessMemory();
 }

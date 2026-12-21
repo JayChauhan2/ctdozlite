@@ -1,4 +1,4 @@
-//! Pure-Zig procedural anti-aliased SDF vector icon generator (48x48 RGBA).
+//! Pure-Zig procedural anti-aliased SDF vector icon generator (32x32 RGBA).
 //! Covers the full Zalo PC desktop icon set: nav rail, header toolbar, composer,
 //! file/contact/photo cards, and frameless window controls.
 
@@ -93,7 +93,7 @@ pub const IconSet = struct {
     }
 };
 
-const ICON_SIZE: u16 = 48;
+const ICON_SIZE: u16 = 32;
 const SdfFn = *const fn (x: f32, y: f32) f32;
 
 fn renderIcon(alloc: std.mem.Allocator, icon_id: u64, sdf: SdfFn) !gzig.ImageData {
@@ -401,10 +401,10 @@ fn sdfWinClose(x: f32, y: f32) f32 {
     return @min(sdSegment(x, y, -0.42, -0.42, 0.42, 0.42, 0.068), sdSegment(x, y, 0.42, -0.42, -0.42, 0.42, 0.068));
 }
 
-test "IconSet generates all 32 48x48 RGBA vector icons cleanly without leaks" {
+test "IconSet generates all 32 32x32 RGBA vector icons cleanly without leaks" {
     var icons = try IconSet.init(std.testing.allocator);
     defer icons.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u16, 48), icons.chat.width);
-    try std.testing.expectEqual(@as(u16, 48), icons.panel_right.height);
-    try std.testing.expectEqual(@as(usize, 48 * 48 * 4), icons.thumb_up.pixels.len);
+    try std.testing.expectEqual(@as(u16, 32), icons.chat.width);
+    try std.testing.expectEqual(@as(u16, 32), icons.panel_right.height);
+    try std.testing.expectEqual(@as(usize, 32 * 32 * 4), icons.thumb_up.pixels.len);
 }

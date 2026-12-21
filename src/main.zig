@@ -76,8 +76,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // Live startup: restore saved `gzig_session.json` or start real Zalo QR login
+    // (gzig.App.run automatically trims startup working-set pages after frame 2)
     try model.startOrRestore();
-    win_chrome.trimWorkingSet();
     try app.run(model, renderAppErased, model.clearColor(), .vsync);
 }
 

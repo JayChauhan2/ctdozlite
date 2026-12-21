@@ -475,6 +475,12 @@ pub const ZaloModel = struct {
             self.session = s;
             res.session = null;
             self.screen = .authenticated;
+            // Free 512x512 (~1 MB) QR RGBA texture once authenticated
+            if (self.qr_ticket) |*qt| {
+                qt.deinit(self.gpa);
+                self.qr_ticket = null;
+            }
+            win_chrome.trimWorkingSet();
 
             for (self.conversations.items) |*c| c.deinit(self.gpa);
             self.conversations.clearRetainingCapacity();

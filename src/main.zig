@@ -1,6 +1,7 @@
 //! ctdozlite-gzig — Real Native Zalo PC Client powered by GZig (Zig 0.16.0, zero external deps).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const gzig = @import("gzig");
 const protocol = @import("protocol.zig");
 const zalo_qr = @import("zalo_qr.zig");
@@ -21,9 +22,10 @@ fn renderAppErased(raw: ?*anyopaque, wc: *WindowContext) anyerror!AnyElement {
 }
 
 pub fn main(init: std.process.Init) !void {
+    // Use DebugAllocator in Debug for leak checking; use lean c_allocator in Release builds.
     var dbg: std.heap.DebugAllocator(.{}) = .init;
-    defer std.debug.assert(dbg.deinit() == .ok);
-    const gpa = dbg.allocator();
+    defer if (builtin.mode == .Debug) std.debug.assert(dbg.deinit() == .ok);
+    const gpa = if (builtin.mode == .Debug) dbg.allocator() else std.heap.c_allocator;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var smoke_test = false;
@@ -75,6 +77,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Live startup: restore saved `gzig_session.json` or start real Zalo QR login
     try model.startOrRestore();
+    win_chrome.trimWorkingSet();
     try app.run(model, renderAppErased, model.clearColor(), .vsync);
 }
 

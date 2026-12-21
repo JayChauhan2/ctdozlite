@@ -1,13 +1,12 @@
-//! Polished native Zalo PC desktop UI built with GZig + 48x48 SDF vector icons.
-//! Implements all critique fixes (F1-F8):
-//! - F1: Semantic error banner with inline Retry + helpful chat empty-state
-//! - F2: Hover tooltips on every nav rail icon
-//! - F3: Logout confirmation modal + visual separation from theme toggle
-//! - F4: UTF-8 safe `...` truncation, unified search input, balanced 50/50 filter tabs
-//! - F5: Keyboard shortcuts (Enter sends message, Esc closes modals, Tab focusable rail/send)
-//! - F6: Developer telemetry (`GPU draws`, `ZPW_VER`) gated behind Wire Inspector toggle
-//! - F7: Clean `CL` initials for Cloud của tôi
-//! - F8: Single-edge 1px pane dividers (no 2px double seams) + right-aligned modal footers
+//! Full Zalo PC desktop UI in GZig matching the ctdozlite reference screenshot:
+//! - Custom frameless 38px titlebar (drag, double-click max, min/max/close)
+//! - 56px Left Nav Rail (User Avatar, Messages, Cloud Files, Contacts, QR/Scan, Theme, Tools/Guard)
+//! - 300px Sidebar (Borderless Search + Bell + Plus, underlined 4-tab filter `Ưu tiên | Khác | Chưa đọc | 1-1`
+//!   + Tag/Filter icons, Connecting amber strip, flat conversation rows with online dot & label tag)
+//! - Right Chat Workspace (6-icon header toolbar, collapsible Pinned Message bar `+N ghim ▾`,
+//!   inline message search, rich variable-height cards: Text, PDF/File with Download & Reaction pill,
+//!   Contact Card with Clipboard Copy + Message/Profile buttons, Photo Card with retryable error state
+//!   + caption, Composer bar with `...` attach menu + Emoji + Quick Like/Send, and Right Info Drawer).
 
 const std = @import("std");
 const gzig = @import("gzig");
@@ -15,6 +14,7 @@ const protocol = @import("protocol.zig");
 const model_mod = @import("model.zig");
 
 const ZaloModel = model_mod.ZaloModel;
+const Message = model_mod.Message;
 const ElementId = gzig.ElementId;
 const WindowContext = gzig.WindowContext;
 const AnyElement = gzig.AnyElement;
@@ -24,12 +24,12 @@ const ZALO_BLUE = Rgba.fromHex(0x0068FF);
 const ZALO_BLUE_DARK = Rgba.fromHex(0x0055D4);
 const DARK_PRIMARY = Rgba.fromHex(0x2563EB);
 const DARK_PRIMARY_HOVER = Rgba.fromHex(0x60A5FA);
-const ONLINE_GREEN = Rgba.fromHex(0x16A34A);
 const BADGE_RED = Rgba.fromHex(0xDC2626);
 const BADGE_RED_HOVER = Rgba.fromHex(0xB91C1C);
 const WARN_AMBER = Rgba.fromHex(0xD97706);
 
-/// Exact ctdozlite DESIGN.md palette ("Bàn làm việc ban đêm" One Dark + soft Light mode).
+const TITLEBAR_H: f32 = 38.0;
+
 const CtdoPalette = struct {
     rail_bg: Rgba,
     sidebar_bg: Rgba,
@@ -52,14 +52,14 @@ const CtdoPalette = struct {
 
     fn forMode(is_dark: bool) CtdoPalette {
         return if (is_dark) .{
-            .rail_bg = Rgba.fromHex(0x181B20),
+            .rail_bg = Rgba.fromHex(0x16191D),
             .sidebar_bg = Rgba.fromHex(0x22262B),
             .canvas_bg = Rgba.fromHex(0x1D2025),
             .elevated_bg = Rgba.fromHex(0x282D33),
             .hover_bg = Rgba.fromHex(0x2E333A),
             .selected_bg = Rgba.fromHex(0x1F344D),
             .input_bg = Rgba.fromHex(0x1A1D22),
-            .border = Rgba.fromHex(0x373D45),
+            .border = Rgba.fromHex(0x323840),
             .text_primary = Rgba.fromHex(0xE6E9EE),
             .text_muted = Rgba.fromHex(0x8E96A4),
             .primary = DARK_PRIMARY,
@@ -68,8 +68,8 @@ const CtdoPalette = struct {
             .bubble_out_bg = Rgba.fromHex(0x1F344D),
             .bubble_out_text = Rgba.fromHex(0xEBF0F6),
             .bubble_out_meta = Rgba.fromHex(0x9DB2CC),
-            .bubble_in_bg = Rgba.fromHex(0x282D33),
-            .bubble_in_border = Rgba.fromHex(0x373D45),
+            .bubble_in_bg = Rgba.fromHex(0x262B31),
+            .bubble_in_border = Rgba.fromHex(0x343A42),
         } else .{
             .rail_bg = ZALO_BLUE,
             .sidebar_bg = Rgba.fromHex(0xF8FAFC),
@@ -96,10 +96,47 @@ const CtdoPalette = struct {
 const ConvClickCtx = struct {
     model: *ZaloModel,
     idx: usize,
-
     fn onClick(raw: ?*anyopaque, wc: *WindowContext) void {
         const ctx: *const ConvClickCtx = @ptrCast(@alignCast(raw.?));
         ctx.model.selectConversation(ctx.idx);
+        wc.invalidate();
+    }
+};
+
+const MsgActionCtx = struct {
+    model: *ZaloModel,
+    msg_idx: usize,
+    text: []const u8 = "",
+
+    fn onReact(raw: ?*anyopaque, wc: *WindowContext) void {
+        const ctx: *const MsgActionCtx = @ptrCast(@alignCast(raw.?));
+        ctx.model.toggleReaction(ctx.msg_idx);
+        wc.invalidate();
+    }
+    fn onDownload(raw: ?*anyopaque, wc: *WindowContext) void {
+        const ctx: *const MsgActionCtx = @ptrCast(@alignCast(raw.?));
+        ctx.model.markFileDownloaded(ctx.msg_idx);
+        wc.invalidate();
+    }
+    fn onRetryPhoto(raw: ?*anyopaque, wc: *WindowContext) void {
+        const ctx: *const MsgActionCtx = @ptrCast(@alignCast(raw.?));
+        ctx.model.retryPhoto(ctx.msg_idx);
+        wc.invalidate();
+    }
+    fn onCopyPhone(raw: ?*anyopaque, wc: *WindowContext) void {
+        const ctx: *const MsgActionCtx = @ptrCast(@alignCast(raw.?));
+        wc.window.setClipboardText(ctx.text) catch {};
+        ctx.model.setToast("Đã sao chép số điện thoại vào clipboard");
+        wc.invalidate();
+    }
+};
+
+const FilterClickCtx = struct {
+    model: *ZaloModel,
+    tab: model_mod.FilterTab,
+    fn onClick(raw: ?*anyopaque, wc: *WindowContext) void {
+        const ctx: *const FilterClickCtx = @ptrCast(@alignCast(raw.?));
+        ctx.model.filter = ctx.tab;
         wc.invalidate();
     }
 };
@@ -110,95 +147,162 @@ const Handlers = struct {
         m.is_dark = !m.is_dark;
         wc.invalidate();
     }
-
     fn onToggleInspector(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.show_inspector = !m.show_inspector;
+        m.show_attach_menu = false;
         wc.invalidate();
     }
-
+    fn onToggleInfoPanel(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.show_info_panel = !m.show_info_panel;
+        wc.invalidate();
+    }
+    fn onToggleChatSearch(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.show_chat_search = !m.show_chat_search;
+        if (!m.show_chat_search) m.chat_search_state.setText("") catch {};
+        wc.invalidate();
+    }
+    fn onToggleAttachMenu(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.show_attach_menu = !m.show_attach_menu;
+        wc.invalidate();
+    }
+    fn onTogglePins(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.pins_expanded = !m.pins_expanded;
+        wc.invalidate();
+    }
+    fn onToggleMute(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.muted_notifications = !m.muted_notifications;
+        m.setToast(if (m.muted_notifications) "Đã tắt âm thông báo" else "Đã bật thông báo");
+        wc.invalidate();
+    }
+    fn onToggleLabelFilter(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.label_filter_only = !m.label_filter_only;
+        wc.invalidate();
+    }
     fn onOpenSettings(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.show_logout_modal = false;
         m.show_settings_modal = !m.show_settings_modal;
         wc.invalidate();
     }
-
     fn onCloseSettings(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.show_settings_modal = false;
         wc.invalidate();
     }
-
+    fn onNavMessages(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.nav = .messages;
+        m.show_settings_modal = false;
+        wc.invalidate();
+    }
+    fn onNavFiles(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.nav = .files;
+        m.show_info_panel = true;
+        wc.invalidate();
+    }
+    fn onNavContacts(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.nav = .contacts;
+        m.refreshFriends() catch {};
+        wc.invalidate();
+    }
     fn onRequestLogout(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.show_settings_modal = false;
         m.show_logout_modal = true;
         wc.invalidate();
     }
-
     fn onCancelLogout(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.show_logout_modal = false;
         wc.invalidate();
     }
-
     fn onConfirmLogout(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.show_logout_modal = false;
         m.logoutToQr() catch {};
         wc.invalidate();
     }
-
     fn onRefreshQr(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.startQrLogin() catch {};
         wc.invalidate();
     }
-
     fn onRefreshFriends(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.refreshFriends() catch {};
         wc.invalidate();
     }
-
-    fn onFilterAll(raw: ?*anyopaque, wc: *WindowContext) void {
-        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
-        m.filter = .all;
-        wc.invalidate();
-    }
-
-    fn onFilterOnline(raw: ?*anyopaque, wc: *WindowContext) void {
-        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
-        m.filter = .online;
-        wc.invalidate();
-    }
-
     fn onSend(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
-        m.sendMessageAsync(m.composer_state.textSlice()) catch return;
-        m.composer_state.setText("") catch {};
+        const txt = std.mem.trim(u8, m.composer_state.textSlice(), " \t\r\n");
+        if (txt.len == 0) {
+            // Quick Like 👍 when composer is empty (matches Zalo PC!)
+            m.sendMessageAsync("👍") catch return;
+        } else {
+            m.sendMessageAsync(txt) catch return;
+            m.composer_state.setText("") catch {};
+        }
         wc.invalidate();
     }
-
+    fn onInsertFile(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.insertRichSampleFile() catch {};
+        wc.invalidate();
+    }
+    fn onInsertContact(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.insertRichContactCard() catch {};
+        wc.invalidate();
+    }
+    fn onInsertPhoto(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.insertRichPhotoCard() catch {};
+        wc.invalidate();
+    }
+    fn onPinLast(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.pinLastMessage() catch {};
+        wc.invalidate();
+    }
+    fn onVoiceCall(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.setToast("Gọi thoại Zalo (đang chờ kết nối WebRTC signaling)");
+        wc.invalidate();
+    }
+    fn onVideoCall(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.setToast("Gọi video Zalo (đang chờ kết nối WebRTC signaling)");
+        wc.invalidate();
+    }
+    fn onClearToast(raw: ?*anyopaque, wc: *WindowContext) void {
+        const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
+        m.clearToast();
+        wc.invalidate();
+    }
     fn onToggleTyping(raw: ?*anyopaque, checked: bool, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.privacy.block_typing = checked;
         wc.invalidate();
     }
-
     fn onToggleDelivered(raw: ?*anyopaque, checked: bool, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.privacy.block_delivered = checked;
         wc.invalidate();
     }
-
     fn onToggleSeen(raw: ?*anyopaque, checked: bool, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.privacy.block_seen = checked;
         wc.invalidate();
     }
-
     fn onTitlebarMouseDown(
         raw: ?*anyopaque,
         ev: *const gzig.PlatformEvent,
@@ -214,36 +318,29 @@ const Handlers = struct {
             m.chrome.beginDrag();
         }
     }
-
     fn onWinMinimize(raw: ?*anyopaque, _: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.chrome.minimize();
     }
-
     fn onWinMaximize(raw: ?*anyopaque, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.chrome.toggleMaximize();
         wc.invalidate();
     }
-
     fn onWinClose(raw: ?*anyopaque, _: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
         m.chrome.close();
     }
-
-    /// Global keyboard shortcuts: Esc closes open modals; Enter in composer sends message.
     fn onGlobalKey(raw: ?*anyopaque, ev: *const gzig.PlatformEvent, wc: *WindowContext) void {
         const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
-        if (ev.* != .key_down) return;
+        if (ev.* != .key_down or ev.key_down.repeat) return;
         const k = ev.key_down;
-        if (k.repeat) return;
-
         if (k.key == .escape) {
-            if (m.show_settings_modal or m.show_logout_modal) {
-                m.show_settings_modal = false;
-                m.show_logout_modal = false;
-                wc.invalidate();
-            }
+            m.show_settings_modal = false;
+            m.show_logout_modal = false;
+            m.show_attach_menu = false;
+            m.show_chat_search = false;
+            wc.invalidate();
             return;
         }
         if (k.key == .enter and !k.modifiers.shift and m.screen == .authenticated) {
@@ -256,7 +353,6 @@ const Handlers = struct {
     }
 };
 
-/// UTF-8 safe truncation with `...` so text never clips mid-character in narrow sidebars.
 fn truncateUtf8(arena: std.mem.Allocator, s: []const u8, max_chars: usize) ![]const u8 {
     var count: usize = 0;
     var byte_pos: usize = 0;
@@ -265,79 +361,84 @@ fn truncateUtf8(arena: std.mem.Allocator, s: []const u8, max_chars: usize) ![]co
             return std.fmt.allocPrint(arena, "{s}...", .{s[0..byte_pos]});
         }
         const seq_len = std.unicode.utf8ByteSequenceLength(s[byte_pos]) catch 1;
-        const next_pos = @min(byte_pos + seq_len, s.len);
-        byte_pos = next_pos;
+        byte_pos = @min(byte_pos + seq_len, s.len);
         count += 1;
     }
     return s;
 }
 
-/// Sleek 42x42 monochrome vector icon button with FocusHandle (F5) and hover tooltip tracking (F2).
-fn iconButton(
+fn toolbarIcon(
     arena: std.mem.Allocator,
     elem_id: ElementId,
     img_data: gzig.ImageData,
     size_px: f32,
     icon_px: f32,
     active: bool,
-    on_rail: bool,
-    fh_opt: ?gzig.FocusHandle,
-    t: *const gzig.Theme,
+    p: CtdoPalette,
     ctx: ?*anyopaque,
     cb: *const fn (?*anyopaque, *WindowContext) void,
 ) !*gzig.Div {
     const btn = try gzig.div(arena);
-    const bg_col = if (active)
-        (if (on_rail) Rgba.white.withAlpha(0.22) else ZALO_BLUE.withAlpha(0.16))
-    else
-        Rgba.transparent;
-    const hover_col = if (on_rail) Rgba.white.withAlpha(0.14) else t.surface_hover;
-    const tint_col = if (on_rail)
-        (if (active) Rgba.white else Rgba.white.withAlpha(0.78))
-    else
-        (if (active) ZALO_BLUE else t.text_muted);
-
     _ = btn.id(elem_id)
         .w(size_px)
         .h(size_px)
-        .rounded(10)
+        .rounded(8)
         .justifyCenter()
         .itemsCenter()
         .cursor(.hand)
-        .bg(bg_col)
-        .hoverBg(hover_col)
-        .focusBorder(if (on_rail) Rgba.white else t.accent)
+        .bg(if (active) p.selected_bg else Rgba.transparent)
+        .hoverBg(if (active) p.selected_bg else p.hover_bg)
         .onClick(ctx, cb);
-    if (fh_opt) |fh| {
-        _ = btn.focusable(fh, "IconButton");
-    }
-
     const ic = try gzig.image(arena, img_data);
-    _ = ic.size(icon_px).tint(tint_col);
+    _ = ic.size(icon_px).tint(if (active) p.primary_hover else p.text_muted);
     _ = try btn.child(ic);
     return btn;
 }
 
-const TITLEBAR_H: f32 = 38.0;
-
-/// Custom frameless titlebar replacing the default Windows black caption bar.
-/// Supports OS-native drag-to-move, double-click maximize, and custom Minimize / Maximize / Close buttons.
-fn renderCustomTitleBar(
-    m: *ZaloModel,
+fn railIcon(
     arena: std.mem.Allocator,
-    p: CtdoPalette,
+    elem_id: ElementId,
+    img_data: gzig.ImageData,
+    active: bool,
+    is_dark: bool,
+    fh: gzig.FocusHandle,
+    ctx: ?*anyopaque,
+    cb: *const fn (?*anyopaque, *WindowContext) void,
 ) !*gzig.Div {
+    const btn = try gzig.div(arena);
+    const active_bg = if (is_dark) Rgba.fromHex(0x28364A) else Rgba.white.withAlpha(0.24);
+    const hover_bg = if (is_dark) Rgba.fromHex(0x232830) else Rgba.white.withAlpha(0.14);
+    const tint = if (active) Rgba.white else Rgba.white.withAlpha(if (is_dark) 0.65 else 0.78);
+    _ = btn.id(elem_id)
+        .w(40)
+        .h(40)
+        .rounded(20)
+        .justifyCenter()
+        .itemsCenter()
+        .cursor(.hand)
+        .bg(if (active) active_bg else Rgba.transparent)
+        .hoverBg(if (active) active_bg else hover_bg)
+        .focusable(fh, "RailBtn")
+        .focusBorder(Rgba.white.withAlpha(0.6))
+        .onClick(ctx, cb);
+    const ic = try gzig.image(arena, img_data);
+    _ = ic.size(19).tint(tint);
+    _ = try btn.child(ic);
+    return btn;
+}
+
+/// Custom 38px frameless titlebar.
+fn renderCustomTitleBar(m: *ZaloModel, arena: std.mem.Allocator, p: CtdoPalette) !*gzig.Div {
     const bar = try gzig.div(arena);
     _ = bar.row()
         .wFull()
         .h(TITLEBAR_H)
         .itemsCenter()
         .justifyBetween()
-        .bg(if (m.is_dark) Rgba.fromHex(0x181B20) else Rgba.fromHex(0xF1F5F9));
+        .bg(p.rail_bg);
     bar.style.border_widths = .{ .bottom = 1 };
     bar.style.border_color = p.border;
 
-    // Left + Center draggable caption region
     const drag_zone = try gzig.div(arena);
     _ = drag_zone.id(ElementId.fromSlice("win-drag"))
         .row()
@@ -356,13 +457,13 @@ fn renderCustomTitleBar(
     _ = try drag_zone.child(emblem);
 
     const title_lbl = try gzig.text(arena, "ctdozlite");
-    _ = title_lbl.fontSize(12).weight(.bold).color(p.text_primary).shrink0();
+    _ = title_lbl.fontSize(12).weight(.bold).color(if (m.is_dark) p.text_primary else Rgba.white).shrink0();
     _ = try drag_zone.child(title_lbl);
 
     const gzig_pill = try gzig.div(arena);
-    _ = gzig_pill.px(6).py(2).rounded(4).bg(p.primary.withAlpha(0.16));
+    _ = gzig_pill.px(6).py(2).rounded(4).bg(if (m.is_dark) p.primary.withAlpha(0.18) else Rgba.white.withAlpha(0.20));
     const gzig_txt = try gzig.text(arena, "GZig");
-    _ = gzig_txt.fontSize(10).weight(.bold).color(if (m.is_dark) DARK_PRIMARY_HOVER else ZALO_BLUE).shrink0();
+    _ = gzig_txt.fontSize(10).weight(.bold).color(if (m.is_dark) DARK_PRIMARY_HOVER else Rgba.white).shrink0();
     _ = try gzig_pill.child(gzig_txt);
     _ = try drag_zone.child(gzig_pill);
 
@@ -371,58 +472,36 @@ fn renderCustomTitleBar(
     else
         "Đăng nhập QR";
     const sep_dot = try gzig.text(arena, "·");
-    _ = sep_dot.fontSize(12).color(p.text_muted.withAlpha(0.50)).shrink0();
+    _ = sep_dot.fontSize(12).color(if (m.is_dark) p.text_muted.withAlpha(0.5) else Rgba.white.withAlpha(0.5)).shrink0();
     _ = try drag_zone.child(sep_dot);
-
     const ctx_txt = try gzig.text(arena, ctx_label);
-    _ = ctx_txt.fontSize(12).color(p.text_muted.withAlpha(0.68)).shrink0();
+    _ = ctx_txt.fontSize(12).color(if (m.is_dark) p.text_muted.withAlpha(0.70) else Rgba.white.withAlpha(0.85)).shrink0();
     _ = try drag_zone.child(ctx_txt);
-
     _ = try bar.child(drag_zone);
 
-    // Right window control buttons (Minimize / Maximize / Close with extra right breathing room)
     const controls = try gzig.div(arena);
     _ = controls.row().hFull().itemsCenter();
+    const ctrl_tint = if (m.is_dark) p.text_muted else Rgba.white.withAlpha(0.85);
+    const ctrl_hover = if (m.is_dark) p.hover_bg else Rgba.white.withAlpha(0.15);
 
     const btn_min = try gzig.div(arena);
-    _ = btn_min.id(ElementId.fromSlice("win-min"))
-        .w(44)
-        .hFull()
-        .justifyCenter()
-        .itemsCenter()
-        .cursor(.hand)
-        .hoverBg(p.hover_bg)
-        .onClick(m, Handlers.onWinMinimize);
+    _ = btn_min.id(ElementId.fromSlice("win-min")).w(44).hFull().justifyCenter().itemsCenter().cursor(.hand).hoverBg(ctrl_hover).onClick(m, Handlers.onWinMinimize);
     const ic_min = try gzig.image(arena, m.icons.win_min);
-    _ = ic_min.size(13).tint(p.text_muted);
+    _ = ic_min.size(13).tint(ctrl_tint);
     _ = try btn_min.child(ic_min);
     _ = try controls.child(btn_min);
 
     const btn_max = try gzig.div(arena);
-    _ = btn_max.id(ElementId.fromSlice("win-max"))
-        .w(44)
-        .hFull()
-        .justifyCenter()
-        .itemsCenter()
-        .cursor(.hand)
-        .hoverBg(p.hover_bg)
-        .onClick(m, Handlers.onWinMaximize);
+    _ = btn_max.id(ElementId.fromSlice("win-max")).w(44).hFull().justifyCenter().itemsCenter().cursor(.hand).hoverBg(ctrl_hover).onClick(m, Handlers.onWinMaximize);
     const ic_max = try gzig.image(arena, m.icons.win_max);
-    _ = ic_max.size(12).tint(p.text_muted);
+    _ = ic_max.size(12).tint(ctrl_tint);
     _ = try btn_max.child(ic_max);
     _ = try controls.child(btn_max);
 
     const btn_close = try gzig.div(arena);
-    _ = btn_close.id(ElementId.fromSlice("win-close"))
-        .w(50)
-        .hFull()
-        .justifyCenter()
-        .itemsCenter()
-        .cursor(.hand)
-        .hoverBg(Rgba.fromHex(0xE81123))
-        .onClick(m, Handlers.onWinClose);
+    _ = btn_close.id(ElementId.fromSlice("win-close")).w(50).hFull().justifyCenter().itemsCenter().cursor(.hand).hoverBg(Rgba.fromHex(0xE81123)).onClick(m, Handlers.onWinClose);
     const ic_close = try gzig.image(arena, m.icons.win_close);
-    _ = ic_close.size(13).tint(p.text_primary);
+    _ = ic_close.size(13).tint(if (m.is_dark) p.text_primary else Rgba.white);
     _ = try btn_close.child(ic_close);
     _ = try controls.child(btn_close);
 
@@ -431,7 +510,6 @@ fn renderCustomTitleBar(
 }
 
 pub fn renderApp(m: *ZaloModel, wc: *WindowContext) !AnyElement {
-    // Register keyboard shortcuts on composer (Enter sends) and any currently focused element (Esc closes modals)
     try wc.registerKeyListener(.{
         .focus_id = m.composer_state.focus_handle.id,
         .ctx = m,
@@ -446,7 +524,6 @@ pub fn renderApp(m: *ZaloModel, wc: *WindowContext) !AnyElement {
             });
         }
     }
-
     return switch (m.screen) {
         .qr_login => renderQrLoginScreen(m, wc),
         .authenticated => renderChatWorkspace(m, wc),
@@ -460,69 +537,12 @@ pub fn renderApp(m: *ZaloModel, wc: *WindowContext) !AnyElement {
 fn renderQrLoginScreen(m: *ZaloModel, wc: *WindowContext) !AnyElement {
     const arena = wc.arena();
     const t = m.currentTheme();
+    const p = CtdoPalette.forMode(m.is_dark);
     const sz = wc.logicalSize();
 
-    const p = CtdoPalette.forMode(m.is_dark);
     const root = try gzig.div(arena);
-    _ = root.col()
-        .w(sz.width)
-        .h(sz.height)
-        .bg(if (m.is_dark) p.canvas_bg else Rgba.fromHex(0xEEF4FF));
-
+    _ = root.col().w(sz.width).h(sz.height).bg(p.canvas_bg);
     _ = try root.child(try renderCustomTitleBar(m, arena, p));
-
-    const top_bar = try gzig.div(arena);
-    _ = top_bar.row().wFull().h(56).px(24).justifyBetween().itemsCenter();
-
-    const brand_row = try gzig.div(arena);
-    _ = brand_row.row().gap(10).itemsCenter();
-    const badge = try gzig.div(arena);
-    _ = badge.w(34).h(34).rounded(10).justifyCenter().itemsCenter().bg(ZALO_BLUE);
-    const badge_ic = try gzig.image(arena, m.icons.chat);
-    _ = badge_ic.size(19).tint(Rgba.white);
-    _ = try badge.child(badge_ic);
-    _ = try brand_row.child(badge);
-
-    const app_lbl = try gzig.text(arena, "ctdozlite · GZig");
-    _ = app_lbl.fontSize(16).weight(.bold).color(t.text).shrink0();
-    _ = try brand_row.child(app_lbl);
-    _ = try top_bar.child(brand_row);
-
-    const top_right = try gzig.div(arena);
-    _ = top_right.row().gap(8).itemsCenter();
-
-    const guard_btn = try iconButton(
-        arena,
-        ElementId.fromSlice("qr-guard"),
-        m.icons.shield,
-        36,
-        18,
-        m.privacy.activeCount() > 0,
-        false,
-        m.rail_fhs[3],
-        t,
-        m,
-        Handlers.onOpenSettings,
-    );
-    _ = try top_right.child(guard_btn);
-
-    const theme_btn = try iconButton(
-        arena,
-        ElementId.fromSlice("qr-theme"),
-        if (m.is_dark) m.icons.sun else m.icons.moon,
-        36,
-        18,
-        false,
-        false,
-        m.rail_fhs[4],
-        t,
-        m,
-        Handlers.onToggleTheme,
-    );
-    _ = try top_right.child(theme_btn);
-
-    _ = try top_bar.child(top_right);
-    _ = try root.child(top_bar);
 
     const center_wrap = try gzig.div(arena);
     _ = center_wrap.col().wFull().grow(1).justifyCenter().itemsCenter().p(20);
@@ -534,19 +554,15 @@ fn renderQrLoginScreen(m: *ZaloModel, wc: *WindowContext) !AnyElement {
         .gap(16)
         .itemsCenter()
         .rounded(16)
-        .bg(t.surface)
-        .shadow(.{
-            .color = Rgba.fromHexAlpha(0x0F172A_22),
-            .offset = .{ .x = 0, .y = 12 },
-            .blur_radius = 28,
-        });
+        .bg(p.sidebar_bg)
+        .border(1, p.border);
 
     const title = try gzig.text(arena, "Đăng nhập Zalo bằng mã QR");
-    _ = title.fontSize(20).weight(.bold).color(t.text).shrink0();
+    _ = title.fontSize(20).weight(.bold).color(p.text_primary).shrink0();
     _ = try card.child(title);
 
     const subtitle = try gzig.text(arena, "Quét trực tiếp từ ứng dụng Zalo trên điện thoại");
-    _ = subtitle.fontSize(13).color(t.text_muted).shrink0();
+    _ = subtitle.fontSize(13).color(p.text_muted).shrink0();
     _ = try card.child(subtitle);
 
     const qr_frame = try gzig.div(arena);
@@ -559,9 +575,9 @@ fn renderQrLoginScreen(m: *ZaloModel, wc: *WindowContext) !AnyElement {
         .rounded(14)
         .bg(Rgba.white)
         .border(2, switch (m.qr_phase) {
-            .scanned, .syncing => ONLINE_GREEN,
+            .scanned, .syncing => p.online,
             .failed => BADGE_RED,
-            else => ZALO_BLUE.withAlpha(0.30),
+            else => p.primary.withAlpha(0.35),
         });
 
     if (m.qr_ticket) |ticket| {
@@ -580,20 +596,13 @@ fn renderQrLoginScreen(m: *ZaloModel, wc: *WindowContext) !AnyElement {
     _ = try card.child(qr_frame);
 
     const status_color = switch (m.qr_phase) {
-        .scanned, .syncing => ONLINE_GREEN,
+        .scanned, .syncing => p.online,
         .failed => BADGE_RED,
         .loading => WARN_AMBER,
-        else => ZALO_BLUE,
+        else => DARK_PRIMARY_HOVER,
     };
     const status_box = try gzig.div(arena);
-    _ = status_box.wFull()
-        .px(12)
-        .py(8)
-        .rounded(8)
-        .justifyCenter()
-        .itemsCenter()
-        .bg(status_color.withAlpha(0.10))
-        .border(1, status_color.withAlpha(0.28));
+    _ = status_box.wFull().px(12).py(8).rounded(8).justifyCenter().itemsCenter().bg(status_color.withAlpha(0.12));
     const st_txt = try gzig.text(arena, if (m.qr_status_text.len > 0) m.qr_status_text else "Sẵn sàng");
     _ = st_txt.fontSize(12).weight(.bold).color(status_color).wrap(true);
     _ = try status_box.child(st_txt);
@@ -606,265 +615,306 @@ fn renderQrLoginScreen(m: *ZaloModel, wc: *WindowContext) !AnyElement {
     }
 
     const refresh_btn = try gzig.button(arena, ElementId.fromSlice("qr-refresh"), "Tạo mã QR mới");
-    _ = refresh_btn.theme(t)
-        .active(true)
-        .paddingXY(20, 8)
-        .focusHandle(m.refresh_qr_fh)
-        .onClick(m, Handlers.onRefreshQr);
+    _ = refresh_btn.theme(t).active(true).paddingXY(20, 8).focusHandle(m.refresh_qr_fh).onClick(m, Handlers.onRefreshQr);
     _ = try card.child(try refresh_btn.intoAny());
 
     _ = try center_wrap.child(card);
     _ = try root.child(center_wrap);
 
-    try appendSettingsModal(root, m, arena, t);
+    try appendSettingsModal(root, m, arena, t, p);
     return try root.intoAny();
 }
 
 // =============================================================================
-// 2. AUTHENTICATED REAL ZALO PC WORKSPACE
+// 2. FULL ZALO PC WORKSPACE (MATCHING REFERENCE SCREENSHOT)
 // =============================================================================
 
-fn renderMessageRow(raw: ?*anyopaque, index: usize, arena: std.mem.Allocator) anyerror!AnyElement {
-    const m: *ZaloModel = @ptrCast(@alignCast(raw.?));
-    const t = m.currentTheme();
-    const conv = &m.conversations.items[m.active_conv_idx];
-    const msg = conv.messages.items[index];
-
-    const row = try gzig.div(arena);
-    _ = row.id(ElementId.fromSlice("z-msg").combine(index))
+fn renderRichMessage(m: *ZaloModel, msg: *const Message, idx: usize, arena: std.mem.Allocator, p: CtdoPalette) !*gzig.Div {
+    const outer = try gzig.div(arena);
+    _ = outer.id(ElementId.fromSlice("z-msg").combine(idx))
         .row()
         .wFull()
-        .h(78)
         .px(18)
-        .py(4)
-        .itemsCenter();
+        .py(5)
+        .gap(10);
 
     if (msg.from_me) {
-        const spacer = try gzig.div(arena);
-        _ = spacer.grow(1);
-        _ = try row.child(spacer);
+        const sp = try gzig.div(arena);
+        _ = sp.grow(1);
+        _ = try outer.child(sp);
+    } else {
+        // Incoming sender circular avatar
+        const av = try gzig.div(arena);
+        _ = av.w(32).h(32).rounded(16).justifyCenter().itemsCenter().bg(Rgba.fromHex(msg.sender_hex));
+        const av_t = try gzig.text(arena, msg.sender_initials[0..]);
+        _ = av_t.fontSize(11).weight(.bold).color(Rgba.white).shrink0();
+        _ = try av.child(av_t);
+        _ = try outer.child(av);
     }
 
-    const bubble_bg = if (msg.from_me)
-        (if (m.is_dark) Rgba.fromHex(0x1E40AF) else Rgba.fromHex(0xE5EFFF))
-    else
-        t.surface;
-    const bubble_text = if (msg.from_me and m.is_dark) Rgba.white else t.text;
-    const meta_color = if (msg.from_me and m.is_dark) Rgba.fromHex(0xBFDBFE) else t.text_muted;
+    const col = try gzig.div(arena);
+    _ = col.col().gap(4);
 
-    const bubble = try gzig.div(arena);
-    _ = bubble.col()
-        .maxW(520)
-        .px(14)
-        .py(8)
-        .gap(3)
-        .rounded(12)
-        .overflowHidden()
-        .bg(bubble_bg)
-        .border(1, if (msg.from_me) ZALO_BLUE.withAlpha(0.42) else t.border);
+    switch (msg.kind) {
+        .text => {
+            const bubble = try gzig.div(arena);
+            _ = bubble.col()
+                .maxW(520)
+                .px(13)
+                .py(9)
+                .gap(3)
+                .rounded(12)
+                .overflowHidden()
+                .bg(if (msg.from_me) p.bubble_out_bg else p.bubble_in_bg)
+                .border(1, if (msg.from_me) p.primary.withAlpha(0.35) else p.bubble_in_border);
 
-    const header = try gzig.div(arena);
-    _ = header.row().gap(8).itemsCenter();
-    const sender_lbl = try gzig.text(arena, msg.sender);
-    _ = sender_lbl.fontSize(11).weight(.bold).color(if (msg.from_me) meta_color else ZALO_BLUE).shrink0();
-    _ = try header.child(sender_lbl);
+            const body_lbl = try gzig.text(arena, msg.body);
+            _ = body_lbl.fontSize(13.5).color(if (msg.from_me) p.bubble_out_text else p.text_primary).wrap(true);
+            _ = try bubble.child(body_lbl);
+            _ = try col.child(bubble);
+        },
+        .file => {
+            // PDF / File Attachment Card (matches `bao-cao-quy-3.pdf · 470.8 KB`)
+            const card = try gzig.div(arena);
+            _ = card.col()
+                .w(290)
+                .p(12)
+                .gap(8)
+                .rounded(12)
+                .bg(p.bubble_in_bg)
+                .border(1, p.bubble_in_border);
 
-    const time_lbl = try gzig.text(arena, msg.time);
-    _ = time_lbl.fontSize(11).color(meta_color).shrink0();
-    _ = try header.child(time_lbl);
+            const top = try gzig.div(arena);
+            _ = top.row().wFull().gap(10).itemsCenter();
+
+            const fbadge = try gzig.div(arena);
+            _ = fbadge.w(40).h(44).rounded(8).justifyCenter().itemsCenter().bg(Rgba.fromHex(msg.file_badge_hex));
+            const fext = try gzig.text(arena, msg.file_ext);
+            _ = fext.fontSize(11).weight(.bold).color(Rgba.white).shrink0();
+            _ = try fbadge.child(fext);
+            _ = try top.child(fbadge);
+
+            const finfo = try gzig.div(arena);
+            _ = finfo.col().grow(1).gap(2).overflowHidden();
+            const fname = try gzig.text(arena, msg.body);
+            _ = fname.fontSize(13).weight(.bold).color(p.text_primary).shrink0();
+            _ = try finfo.child(fname);
+            const fsize_str = if (msg.downloaded) "Đã tải xuống" else msg.file_size;
+            const fsize = try gzig.text(arena, fsize_str);
+            _ = fsize.fontSize(11.5).color(if (msg.downloaded) p.online else p.text_muted).shrink0();
+            _ = try finfo.child(fsize);
+            _ = try top.child(finfo);
+
+            const dctx = try arena.create(MsgActionCtx);
+            dctx.* = .{ .model = m, .msg_idx = idx };
+            const dl_btn = try toolbarIcon(arena, ElementId.fromSlice("msg-dl").combine(idx), m.icons.download, 30, 16, msg.downloaded, p, dctx, MsgActionCtx.onDownload);
+            _ = try top.child(dl_btn);
+            _ = try card.child(top);
+            _ = try col.child(card);
+        },
+        .contact => {
+            // Contact Card (matches `Fixture Card · 0900000000` with Copy + Message + View profile)
+            const card = try gzig.div(arena);
+            _ = card.col()
+                .w(286)
+                .p(14)
+                .gap(12)
+                .rounded(12)
+                .bg(p.bubble_in_bg)
+                .border(1, p.bubble_in_border);
+
+            const top = try gzig.div(arena);
+            _ = top.row().wFull().gap(10).itemsCenter();
+
+            const cav = try gzig.div(arena);
+            _ = cav.w(42).h(42).rounded(21).justifyCenter().itemsCenter().bg(Rgba.fromHex(msg.contact_hex));
+            const ci = try gzig.text(arena, msg.contact_initials[0..]);
+            _ = ci.fontSize(13).weight(.bold).color(Rgba.white).shrink0();
+            _ = try cav.child(ci);
+            _ = try top.child(cav);
+
+            const cmeta = try gzig.div(arena);
+            _ = cmeta.col().grow(1).gap(2);
+            const cn = try gzig.text(arena, msg.contact_name);
+            _ = cn.fontSize(13.5).weight(.bold).color(p.text_primary).shrink0();
+            _ = try cmeta.child(cn);
+            const cp = try gzig.text(arena, msg.contact_phone);
+            _ = cp.fontSize(12).color(p.text_muted).shrink0();
+            _ = try cmeta.child(cp);
+            _ = try top.child(cmeta);
+
+            const copy_ctx = try arena.create(MsgActionCtx);
+            copy_ctx.* = .{ .model = m, .msg_idx = idx, .text = msg.contact_phone };
+            const copy_btn = try toolbarIcon(arena, ElementId.fromSlice("msg-copy").combine(idx), m.icons.copy, 28, 15, false, p, copy_ctx, MsgActionCtx.onCopyPhone);
+            _ = try top.child(copy_btn);
+            _ = try card.child(top);
+
+            // Action buttons row: Nhắn tin | Xem hồ sơ
+            const actions = try gzig.div(arena);
+            _ = actions.row().wFull().gap(8);
+
+            const b_msg = try gzig.div(arena);
+            _ = b_msg.id(ElementId.fromSlice("cc-msg").combine(idx))
+                .row()
+                .grow(1)
+                .py(7)
+                .gap(6)
+                .justifyCenter()
+                .itemsCenter()
+                .rounded(8)
+                .cursor(.hand)
+                .bg(p.input_bg)
+                .hoverBg(p.hover_bg)
+                .border(1, p.border)
+                .onClick(m, Handlers.onNavMessages);
+            const bm_ic = try gzig.image(arena, m.icons.chat);
+            _ = bm_ic.size(13).tint(p.text_primary);
+            _ = try b_msg.child(bm_ic);
+            const bm_lbl = try gzig.text(arena, "Nhắn tin");
+            _ = bm_lbl.fontSize(12).color(p.text_primary).shrink0();
+            _ = try b_msg.child(bm_lbl);
+            _ = try actions.child(b_msg);
+
+            const b_prof = try gzig.div(arena);
+            _ = b_prof.id(ElementId.fromSlice("cc-prof").combine(idx))
+                .row()
+                .grow(1)
+                .py(7)
+                .gap(6)
+                .justifyCenter()
+                .itemsCenter()
+                .rounded(8)
+                .cursor(.hand)
+                .bg(p.input_bg)
+                .hoverBg(p.hover_bg)
+                .border(1, p.border)
+                .onClick(m, Handlers.onToggleInfoPanel);
+            const bp_ic = try gzig.image(arena, m.icons.user);
+            _ = bp_ic.size(13).tint(p.text_primary);
+            _ = try b_prof.child(bp_ic);
+            const bp_lbl = try gzig.text(arena, "Xem hồ sơ");
+            _ = bp_lbl.fontSize(12).color(p.text_primary).shrink0();
+            _ = try b_prof.child(bp_lbl);
+            _ = try actions.child(b_prof);
+
+            _ = try card.child(actions);
+            _ = try col.child(card);
+        },
+        .photo => {
+            // Photo Card with retryable failed-photo placeholder + caption footer
+            const card = try gzig.div(arena);
+            _ = card.col()
+                .w(248)
+                .rounded(12)
+                .overflowHidden()
+                .bg(p.bubble_in_bg)
+                .border(1, p.bubble_in_border);
+
+            const media_box = try gzig.div(arena);
+            _ = media_box.col()
+                .wFull()
+                .h(160)
+                .gap(8)
+                .justifyCenter()
+                .itemsCenter()
+                .bg(if (msg.photo_failed) Rgba.fromHex(0x21262D) else Rgba.fromHex(0x1E3A5F));
+
+            const pic_ic = try gzig.image(arena, m.icons.photo);
+            _ = pic_ic.size(28).tint(if (msg.photo_failed) p.text_muted else p.online);
+            _ = try media_box.child(pic_ic);
+
+            const p_msg = try gzig.text(arena, if (msg.photo_failed) "Không mở được ảnh này" else "Ảnh đã sẵn sàng (1280×720)");
+            _ = p_msg.fontSize(12).color(if (msg.photo_failed) p.text_muted else Rgba.white).shrink0();
+            _ = try media_box.child(p_msg);
+
+            const rctx = try arena.create(MsgActionCtx);
+            rctx.* = .{ .model = m, .msg_idx = idx };
+            const retry_lnk = try gzig.div(arena);
+            _ = retry_lnk.id(ElementId.fromSlice("ph-retry").combine(idx))
+                .px(8)
+                .py(3)
+                .rounded(4)
+                .cursor(.hand)
+                .hoverBg(p.hover_bg)
+                .onClick(rctx, MsgActionCtx.onRetryPhoto);
+            const rl_txt = try gzig.text(arena, if (msg.photo_failed) "Bấm để thử lại" else "Xem lại trạng thái");
+            _ = rl_txt.fontSize(11.5).weight(.bold).color(DARK_PRIMARY_HOVER).shrink0();
+            _ = try retry_lnk.child(rl_txt);
+            _ = try media_box.child(retry_lnk);
+            _ = try card.child(media_box);
+
+            if (msg.body.len > 0) {
+                const cap = try gzig.div(arena);
+                _ = cap.wFull().px(12).py(8).bg(p.bubble_in_bg);
+                cap.style.border_widths = .{ .top = 1 };
+                cap.style.border_color = p.bubble_in_border;
+                const cap_txt = try gzig.text(arena, msg.body);
+                _ = cap_txt.fontSize(13).color(p.text_primary).wrap(true);
+                _ = try cap.child(cap_txt);
+                _ = try card.child(cap);
+            }
+            _ = try col.child(card);
+        },
+    }
+
+    // Meta row: Timestamp + Sent status + interactive Reaction pill
+    const meta = try gzig.div(arena);
+    _ = meta.row().gap(8).itemsCenter();
+    const t_lbl = try gzig.text(arena, msg.time);
+    _ = t_lbl.fontSize(11).color(p.text_muted).shrink0();
+    _ = try meta.child(t_lbl);
 
     if (msg.from_me) {
         const st_str: []const u8 = switch (msg.status) {
             .sending => "Đang gửi...",
-            .sent => "✓ Đã gửi",
-            .failed => "! Lỗi gửi",
+            .sent => "Đã gửi",
+            .failed => "Lỗi gửi",
             .none => "",
         };
         if (st_str.len > 0) {
-            const st_col = switch (msg.status) {
-                .sending => WARN_AMBER,
-                .sent => if (m.is_dark) Rgba.fromHex(0x86EFAC) else ONLINE_GREEN,
-                .failed => BADGE_RED,
-                .none => meta_color,
-            };
-            const st_lbl = try gzig.text(arena, st_str);
-            _ = st_lbl.fontSize(10).weight(.bold).color(st_col).shrink0();
-            _ = try header.child(st_lbl);
+            const st_l = try gzig.text(arena, st_str);
+            _ = st_l.fontSize(11).color(if (msg.status == .failed) BADGE_RED else p.text_muted).shrink0();
+            _ = try meta.child(st_l);
         }
     }
-    _ = try bubble.child(header);
 
-    const body_lbl = try gzig.text(arena, msg.body);
-    _ = body_lbl.fontSize(13).color(bubble_text).wrap(true);
-    _ = try bubble.child(body_lbl);
+    // Interactive Reaction Pill (click to toggle reaction count!)
+    const react_ctx = try arena.create(MsgActionCtx);
+    react_ctx.* = .{ .model = m, .msg_idx = idx };
+    const r_pill = try gzig.div(arena);
+    _ = r_pill.id(ElementId.fromSlice("msg-react").combine(idx))
+        .row()
+        .px(7)
+        .py(2)
+        .gap(4)
+        .rounded(11)
+        .itemsCenter()
+        .cursor(.hand)
+        .bg(if (msg.my_reacted) p.selected_bg else p.elevated_bg)
+        .hoverBg(p.hover_bg)
+        .border(1, if (msg.my_reacted) p.primary.withAlpha(0.5) else p.border)
+        .onClick(react_ctx, MsgActionCtx.onReact);
+    const r_ic = try gzig.image(arena, m.icons.thumb_up);
+    _ = r_ic.size(11).tint(if (msg.my_reacted) DARK_PRIMARY_HOVER else WARN_AMBER);
+    _ = try r_pill.child(r_ic);
+    const r_str = try std.fmt.allocPrint(arena, "{d}", .{msg.reaction_count});
+    const r_txt = try gzig.text(arena, if (msg.reaction_count > 0) r_str else "+");
+    _ = r_txt.fontSize(10.5).weight(.bold).color(p.text_primary).shrink0();
+    _ = try r_pill.child(r_txt);
+    _ = try meta.child(r_pill);
 
-    _ = try row.child(bubble);
-    return try row.intoAny();
+    _ = try col.child(meta);
+    _ = try outer.child(col);
+    return outer;
 }
 
 fn renderChatWorkspace(m: *ZaloModel, wc: *WindowContext) !AnyElement {
     const arena = wc.arena();
     const t = m.currentTheme();
+    const p = CtdoPalette.forMode(m.is_dark);
     const sz = wc.logicalSize();
 
-    const p = CtdoPalette.forMode(m.is_dark);
-    const frame = try gzig.div(arena);
-    _ = frame.col().w(sz.width).h(sz.height).bg(p.canvas_bg);
-    _ = try frame.child(try renderCustomTitleBar(m, arena, p));
-
-    const root = try gzig.div(arena);
-    _ = root.row().wFull().grow(1).bg(p.canvas_bg);
-
-    // Track hovered rail icon for floating tooltip (F2)
-    var tooltip_text: ?[]const u8 = null;
-    var tooltip_y: f32 = 0;
-
-    // 1. Sleek Left Nav Rail (60px) using ctdozlite DESIGN.md rail palette
-    const rail = try gzig.div(arena);
-    _ = rail.col()
-        .w(60)
-        .hFull()
-        .py(14)
-        .gap(8)
-        .itemsCenter()
-        .justifyBetween()
-        .bg(p.rail_bg);
-    if (m.is_dark) {
-        rail.style.border_widths = .{ .right = 1 };
-        rail.style.border_color = p.border;
-    }
-
-    const rail_top = try gzig.div(arena);
-    _ = rail_top.col().gap(8).itemsCenter();
-
-    const id_chat = ElementId.fromSlice("rail-chat");
-    const id_ref = ElementId.fromSlice("rail-refresh");
-    const id_term = ElementId.fromSlice("rail-term");
-    const id_shield = ElementId.fromSlice("rail-shield");
-    const id_theme = ElementId.fromSlice("rail-theme");
-    const id_logout = ElementId.fromSlice("rail-logout");
-
-    if (!m.show_settings_modal and !m.show_logout_modal and wc.mouse_pos.x >= 6 and wc.mouse_pos.x <= 54) {
-        const my = wc.mouse_pos.y - TITLEBAR_H;
-        if (my >= 14 and my <= 56) {
-            tooltip_text = "Tin nhắn";
-            tooltip_y = TITLEBAR_H + 22;
-        } else if (my >= 64 and my <= 106) {
-            tooltip_text = "Tải lại danh bạ";
-            tooltip_y = TITLEBAR_H + 72;
-        } else if (my >= 114 and my <= 156) {
-            tooltip_text = "Kiểm tra giao thức (Dev)";
-            tooltip_y = TITLEBAR_H + 122;
-        } else if (my >= 164 and my <= 206) {
-            tooltip_text = "Privacy Guard & Tài khoản";
-            tooltip_y = TITLEBAR_H + 172;
-        } else if (my >= sz.height - TITLEBAR_H - 120 and my <= sz.height - TITLEBAR_H - 74) {
-            tooltip_text = if (m.is_dark) "Chuyển giao diện Sáng" else "Chuyển giao diện Tối";
-            tooltip_y = @max(220, sz.height - 110);
-        } else if (my >= sz.height - TITLEBAR_H - 58 and my <= sz.height - TITLEBAR_H - 12) {
-            tooltip_text = "Đăng xuất";
-            tooltip_y = @max(260, sz.height - 50);
-        }
-    }
-
-    _ = try rail_top.child(try iconButton(
-        arena,
-        id_chat,
-        m.icons.chat,
-        42,
-        21,
-        !m.show_settings_modal and !m.show_inspector,
-        true,
-        m.rail_fhs[0],
-        t,
-        m,
-        Handlers.onCloseSettings,
-    ));
-    _ = try rail_top.child(try iconButton(
-        arena,
-        id_ref,
-        m.icons.refresh,
-        42,
-        19,
-        m.friends_loading,
-        true,
-        m.rail_fhs[1],
-        t,
-        m,
-        Handlers.onRefreshFriends,
-    ));
-    _ = try rail_top.child(try iconButton(
-        arena,
-        id_term,
-        m.icons.terminal,
-        42,
-        19,
-        m.show_inspector,
-        true,
-        m.rail_fhs[2],
-        t,
-        m,
-        Handlers.onToggleInspector,
-    ));
-    _ = try rail_top.child(try iconButton(
-        arena,
-        id_shield,
-        m.icons.shield,
-        42,
-        20,
-        m.show_settings_modal,
-        true,
-        m.rail_fhs[3],
-        t,
-        m,
-        Handlers.onOpenSettings,
-    ));
-    _ = try rail.child(rail_top);
-
-    // Bottom rail: theme toggle separated by divider from destructive Logout (F3)
-    const rail_bot = try gzig.div(arena);
-    _ = rail_bot.col().gap(10).itemsCenter();
-    _ = try rail_bot.child(try iconButton(
-        arena,
-        id_theme,
-        if (m.is_dark) m.icons.sun else m.icons.moon,
-        42,
-        19,
-        false,
-        true,
-        m.rail_fhs[4],
-        t,
-        m,
-        Handlers.onToggleTheme,
-    ));
-
-    const sep = try gzig.div(arena);
-    _ = sep.w(24).h(1).bg(Rgba.white.withAlpha(0.24));
-    _ = try rail_bot.child(sep);
-
-    _ = try rail_bot.child(try iconButton(
-        arena,
-        id_logout,
-        m.icons.logout,
-        42,
-        19,
-        m.show_logout_modal,
-        true,
-        m.rail_fhs[5],
-        t,
-        m,
-        Handlers.onRequestLogout,
-    ));
-    _ = try rail.child(rail_bot);
-    _ = try root.child(rail);
-
-    // 2. Sidebar (310px, crisp single right border — ctdozlite DESIGN.md palette)
-    const sidebar = try gzig.div(arena);
-    _ = sidebar.col().w(310).hFull().bg(p.sidebar_bg);
-    sidebar.style.border_widths = .{ .right = 1 };
-    sidebar.style.border_color = p.border;
-
-    // Arena-allocated borderless Theme for seamless single-frame Search & Composer inputs
+    // Borderless Theme for single-frame inputs
     const borderless_t = try arena.create(gzig.Theme);
     borderless_t.* = t.*;
     borderless_t.bg = Rgba.transparent;
@@ -872,121 +922,195 @@ fn renderChatWorkspace(m: *ZaloModel, wc: *WindowContext) !AnyElement {
     borderless_t.border = Rgba.transparent;
     borderless_t.accent = Rgba.transparent;
 
+    const frame = try gzig.div(arena);
+    _ = frame.col().w(sz.width).h(sz.height).bg(p.canvas_bg);
+    _ = try frame.child(try renderCustomTitleBar(m, arena, p));
+
+    const root = try gzig.div(arena);
+    _ = root.row().wFull().grow(1).bg(p.canvas_bg);
+
+    // Track hover tooltip on left rail
+    var tooltip_text: ?[]const u8 = null;
+    var tooltip_y: f32 = 0;
+    if (!m.show_settings_modal and !m.show_logout_modal and wc.mouse_pos.x >= 6 and wc.mouse_pos.x <= 52) {
+        const my = wc.mouse_pos.y - TITLEBAR_H;
+        if (my >= 12 and my <= 54) {
+            tooltip_text = "Tài khoản & Privacy Guard";
+            tooltip_y = TITLEBAR_H + 20;
+        } else if (my >= 64 and my <= 104) {
+            tooltip_text = "Tin nhắn";
+            tooltip_y = TITLEBAR_H + 72;
+        } else if (my >= 114 and my <= 154) {
+            tooltip_text = "Tệp & Thông tin hội thoại";
+            tooltip_y = TITLEBAR_H + 122;
+        } else if (my >= 164 and my <= 204) {
+            tooltip_text = "Tải lại danh bạ Zalo";
+            tooltip_y = TITLEBAR_H + 172;
+        } else if (my >= 214 and my <= 254) {
+            tooltip_text = "Đăng nhập QR / Đăng xuất";
+            tooltip_y = TITLEBAR_H + 222;
+        } else if (my >= sz.height - TITLEBAR_H - 108 and my <= sz.height - TITLEBAR_H - 64) {
+            tooltip_text = if (m.is_dark) "Chuyển giao diện Sáng" else "Chuyển giao diện Tối";
+            tooltip_y = @max(220, sz.height - 96);
+        } else if (my >= sz.height - TITLEBAR_H - 54 and my <= sz.height - TITLEBAR_H - 10) {
+            tooltip_text = "Công cụ & Kiểm tra giao thức";
+            tooltip_y = @max(260, sz.height - 46);
+        }
+    }
+
+    // =========================================================================
+    // 1. LEFT NAV RAIL (56px, exact reference layout)
+    // =========================================================================
+    const rail = try gzig.div(arena);
+    _ = rail.col().w(56).hFull().py(14).itemsCenter().justifyBetween().bg(p.rail_bg);
+    if (m.is_dark) {
+        rail.style.border_widths = .{ .right = 1 };
+        rail.style.border_color = p.border;
+    }
+
+    const rail_top = try gzig.div(arena);
+    _ = rail_top.col().gap(10).itemsCenter();
+
+    // Blue User Avatar Circle at top of rail
+    const user_av = try gzig.div(arena);
+    _ = user_av.id(ElementId.fromSlice("rail-user"))
+        .w(38)
+        .h(38)
+        .rounded(19)
+        .justifyCenter()
+        .itemsCenter()
+        .cursor(.hand)
+        .bg(ZALO_BLUE)
+        .hoverBg(ZALO_BLUE_DARK)
+        .focusable(m.rail_fhs[0], "UserAvatar")
+        .onClick(m, Handlers.onOpenSettings);
+    const ua_ic = try gzig.image(arena, m.icons.user);
+    _ = ua_ic.size(19).tint(Rgba.white);
+    _ = try user_av.child(ua_ic);
+    _ = try rail_top.child(user_av);
+
+    _ = try rail_top.child(try railIcon(arena, ElementId.fromSlice("rail-msg"), m.icons.chat, m.nav == .messages, m.is_dark, m.rail_fhs[1], m, Handlers.onNavMessages));
+    _ = try rail_top.child(try railIcon(arena, ElementId.fromSlice("rail-files"), m.icons.folder, m.nav == .files, m.is_dark, m.rail_fhs[2], m, Handlers.onNavFiles));
+    _ = try rail_top.child(try railIcon(arena, ElementId.fromSlice("rail-contacts"), m.icons.contacts, m.nav == .contacts, m.is_dark, m.rail_fhs[3], m, Handlers.onNavContacts));
+    _ = try rail_top.child(try railIcon(arena, ElementId.fromSlice("rail-qr"), m.icons.qr, m.show_logout_modal, m.is_dark, m.rail_fhs[4], m, Handlers.onRequestLogout));
+    _ = try rail.child(rail_top);
+
+    const rail_bot = try gzig.div(arena);
+    _ = rail_bot.col().gap(8).itemsCenter();
+    _ = try rail_bot.child(try railIcon(arena, ElementId.fromSlice("rail-theme"), if (m.is_dark) m.icons.moon else m.icons.sun, false, m.is_dark, m.rail_fhs[5], m, Handlers.onToggleTheme));
+    _ = try rail_bot.child(try railIcon(arena, ElementId.fromSlice("rail-tools"), m.icons.briefcase, m.show_inspector, m.is_dark, m.rail_fhs[6], m, Handlers.onToggleInspector));
+    _ = try rail.child(rail_bot);
+    _ = try root.child(rail);
+
+    // =========================================================================
+    // 2. SIDEBAR (300px, matches reference: Search + Bell + Plus, 4 underlined tabs)
+    // =========================================================================
+    const sidebar = try gzig.div(arena);
+    _ = sidebar.col().w(300).hFull().bg(p.sidebar_bg);
+    sidebar.style.border_widths = .{ .right = 1 };
+    sidebar.style.border_color = p.border;
+
     const sb_top = try gzig.div(arena);
-    _ = sb_top.col().wFull().p(12).gap(10);
+    _ = sb_top.col().wFull().px(12).py(10).gap(10);
 
-    // Sidebar title ("Tin nhắn" — avoids repeating user name already in titlebar) + neutral count badge
-    const sb_title_row = try gzig.div(arena);
-    _ = sb_title_row.row().wFull().justifyBetween().itemsCenter();
-    const app_title = try gzig.text(arena, "Tin nhắn");
-    _ = app_title.fontSize(15).weight(.bold).color(p.text_primary).shrink0();
-    _ = try sb_title_row.child(app_title);
+    // Search + Bell + Plus row
+    const search_bar_row = try gzig.div(arena);
+    _ = search_bar_row.row().wFull().gap(6).itemsCenter();
 
-    const count_str = try std.fmt.allocPrint(arena, "{d} liên hệ", .{m.conversations.items.len});
-    const count_pill = try gzig.div(arena);
-    _ = count_pill.px(8).py(3).rounded(10).bg(p.elevated_bg);
-    const count_txt = try gzig.text(arena, if (m.friends_loading) "Đang tải..." else count_str);
-    _ = count_txt.fontSize(11).weight(.bold).color(if (m.friends_loading) WARN_AMBER else p.text_muted).shrink0();
-    _ = try count_pill.child(count_txt);
-    _ = try sb_title_row.child(count_pill);
-    _ = try sb_top.child(sb_title_row);
-
-    // Single-frame borderless search container (zero nested borders!)
     const search_wrap = try gzig.div(arena);
     _ = search_wrap.row()
-        .wFull()
+        .grow(1)
         .px(10)
         .py(2)
         .gap(6)
         .itemsCenter()
         .rounded(8)
-        .bg(p.input_bg)
-        .border(1, p.border.withAlpha(0.55));
-    const search_ic = try gzig.icon(arena, .search);
-    _ = search_ic.size(14).tint(p.text_muted);
-    _ = try search_wrap.child(search_ic);
+        .bg(p.input_bg);
+    const s_ic = try gzig.image(arena, m.icons.search);
+    _ = s_ic.size(14).tint(p.text_muted);
+    _ = try search_wrap.child(s_ic);
     const search_box = try gzig.textInput(arena, ElementId.fromSlice("z-search"), &m.search_state, borderless_t);
-    _ = search_box.w(236).h(30).grow(1).fontSize(13).placeholder("Tìm bạn bè Zalo...");
+    _ = search_box.w(170).h(30).grow(1).fontSize(13).placeholder("Tìm kiếm");
     search_box.style.border_widths = .{};
     search_box.style.padding = .{ .top = 4, .bottom = 4, .left = 2, .right = 4 };
     _ = try search_wrap.child(try search_box.intoAny());
-    _ = try sb_top.child(search_wrap);
+    _ = try search_bar_row.child(search_wrap);
 
-    // Subtle, non-glaring 50/50 segmented filter control
-    const seg_bar = try gzig.div(arena);
-    _ = seg_bar.row()
-        .wFull()
-        .p(3)
-        .gap(4)
-        .rounded(8)
-        .bg(p.input_bg);
+    _ = try search_bar_row.child(try toolbarIcon(arena, ElementId.fromSlice("sb-bell"), m.icons.bell, 30, 16, m.muted_notifications, p, m, Handlers.onToggleMute));
+    _ = try search_bar_row.child(try toolbarIcon(arena, ElementId.fromSlice("sb-plus"), m.icons.plus, 30, 16, m.friends_loading, p, m, Handlers.onRefreshFriends));
+    _ = try sb_top.child(search_bar_row);
 
-    const active_tab_bg = if (m.is_dark) Rgba.fromHex(0x313844) else Rgba.white;
-    const active_tab_txt = p.text_primary;
+    // Underlined Filter Tabs Row: Ưu tiên | Khác | Chưa đọc | 1-1  + Tag & Filter icons
+    const tab_row = try gzig.div(arena);
+    _ = tab_row.row().wFull().justifyBetween().itemsCenter();
+    tab_row.style.border_widths = .{ .bottom = 1 };
+    tab_row.style.border_color = p.border;
 
-    const tab_all_active = m.filter == .all;
-    const tab_all = try gzig.div(arena);
-    _ = tab_all.id(ElementId.fromSlice("seg-all"))
-        .row()
-        .grow(1)
-        .py(6)
-        .justifyCenter()
-        .itemsCenter()
-        .rounded(6)
-        .cursor(.hand)
-        .bg(if (tab_all_active) active_tab_bg else Rgba.transparent)
-        .hoverBg(if (tab_all_active) active_tab_bg else p.hover_bg)
-        .onClick(m, Handlers.onFilterAll);
-    const tab_all_lbl = try gzig.text(arena, "Tất cả");
-    _ = tab_all_lbl.fontSize(12).weight(if (tab_all_active) .bold else .regular).color(if (tab_all_active) active_tab_txt else p.text_muted).shrink0();
-    _ = try tab_all.child(tab_all_lbl);
-    _ = try seg_bar.child(tab_all);
-
-    const tab_on_active = m.filter == .online;
-    const tab_on = try gzig.div(arena);
-    _ = tab_on.id(ElementId.fromSlice("seg-online"))
-        .row()
-        .grow(1)
-        .py(6)
-        .justifyCenter()
-        .itemsCenter()
-        .rounded(6)
-        .cursor(.hand)
-        .bg(if (tab_on_active) active_tab_bg else Rgba.transparent)
-        .hoverBg(if (tab_on_active) active_tab_bg else p.hover_bg)
-        .onClick(m, Handlers.onFilterOnline);
-    const tab_on_lbl = try gzig.text(arena, "Đang online");
-    _ = tab_on_lbl.fontSize(12).weight(if (tab_on_active) .bold else .regular).color(if (tab_on_active) active_tab_txt else p.text_muted).shrink0();
-    _ = try tab_on.child(tab_on_lbl);
-    _ = try seg_bar.child(tab_on);
-
-    _ = try sb_top.child(seg_bar);
-
-    // Semantic warning/error banner directly in sidebar with Retry button (F1)
-    if (m.friends_error.len > 0) {
-        const err_box = try gzig.div(arena);
-        _ = err_box.col()
-            .wFull()
-            .p(10)
-            .gap(8)
-            .rounded(8)
-            .bg(WARN_AMBER.withAlpha(0.12))
-            .border(1, WARN_AMBER.withAlpha(0.45));
-        const err_lbl = try gzig.text(arena, m.friends_error);
-        _ = err_lbl.fontSize(12).color(if (m.is_dark) Rgba.fromHex(0xFDE68A) else Rgba.fromHex(0x92400E)).wrap(true);
-        _ = try err_box.child(err_lbl);
-
-        const retry_btn = try gzig.button(arena, ElementId.fromSlice("sb-retry"), "Thử tải lại");
-        _ = retry_btn.theme(t).paddingXY(10, 4).fontSize(11).onClick(m, Handlers.onRefreshFriends);
-        _ = try err_box.child(try retry_btn.intoAny());
-        _ = try sb_top.child(err_box);
+    const tabs_left = try gzig.div(arena);
+    _ = tabs_left.row().gap(12).itemsCenter();
+    const tab_defs = [_]struct { tab: model_mod.FilterTab, label: []const u8 }{
+        .{ .tab = .priority, .label = "Ưu tiên" },
+        .{ .tab = .other, .label = "Khác" },
+        .{ .tab = .unread, .label = "Chưa đọc" },
+        .{ .tab = .direct, .label = "1-1" },
+    };
+    for (tab_defs, 0..) |td, ti| {
+        const active = m.filter == td.tab;
+        const fctx = try arena.create(FilterClickCtx);
+        fctx.* = .{ .model = m, .tab = td.tab };
+        const tb = try gzig.div(arena);
+        _ = tb.id(ElementId.fromSlice("sb-tab").combine(ti))
+            .py(6)
+            .cursor(.hand)
+            .onClick(fctx, FilterClickCtx.onClick);
+        if (active) {
+            tb.style.border_widths = .{ .bottom = 2 };
+            tb.style.border_color = p.primary;
+        }
+        const tl = try gzig.text(arena, td.label);
+        _ = tl.fontSize(12.5).weight(if (active) .bold else .regular).color(if (active) p.primary_hover else p.text_muted).shrink0();
+        _ = try tb.child(tl);
+        _ = try tabs_left.child(tb);
     }
+    _ = try tab_row.child(tabs_left);
+
+    const tabs_right = try gzig.div(arena);
+    _ = tabs_right.row().gap(2).itemsCenter();
+    _ = try tabs_right.child(try toolbarIcon(arena, ElementId.fromSlice("sb-tag"), m.icons.tag, 26, 14, m.label_filter_only, p, m, Handlers.onToggleLabelFilter));
+    _ = try tabs_right.child(try toolbarIcon(arena, ElementId.fromSlice("sb-flt"), m.icons.filter, 26, 14, false, p, m, Handlers.onRefreshFriends));
+    _ = try tab_row.child(tabs_right);
+    _ = try sb_top.child(tab_row);
 
     _ = try sidebar.child(sb_top);
 
-    // Conversation list (F4: clean tinted selection, no one-sided bar, UTF-8 `...` truncation)
+    // Amber connection / sync strip (like "Connecting to server..." in reference)
+    if (m.friends_loading or m.friends_error.len > 0) {
+        const conn_strip = try gzig.div(arena);
+        _ = conn_strip.row()
+            .wFull()
+            .px(12)
+            .py(6)
+            .justifyBetween()
+            .itemsCenter()
+            .bg(Rgba.fromHex(0x4A3810));
+        const c_txt = try gzig.text(arena, if (m.friends_loading) "Đang kết nối máy chủ..." else "Lỗi tải danh bạ");
+        _ = c_txt.fontSize(11.5).weight(.bold).color(Rgba.fromHex(0xFBBF24)).shrink0();
+        _ = try conn_strip.child(c_txt);
+
+        if (m.friends_error.len > 0) {
+            const r_lnk = try gzig.div(arena);
+            _ = r_lnk.id(ElementId.fromSlice("sb-retry")).px(6).py(2).rounded(4).cursor(.hand).hoverBg(Rgba.white.withAlpha(0.1)).onClick(m, Handlers.onRefreshFriends);
+            const r_t = try gzig.text(arena, "Thử lại");
+            _ = r_t.fontSize(11).weight(.bold).color(Rgba.white).shrink0();
+            _ = try r_lnk.child(r_t);
+            _ = try conn_strip.child(r_lnk);
+        }
+        _ = try sidebar.child(conn_strip);
+    }
+
+    // Flat Conversation List
     const conv_sv = try gzig.scrollView(arena, ElementId.fromSlice("z-conv-sv"));
-    _ = conv_sv.theme(t).wFull().grow(1).gap(4).state(&m.conv_scroll);
+    _ = conv_sv.theme(t).wFull().grow(1).gap(2).state(&m.conv_scroll);
 
     for (m.conversations.items, 0..) |*conv, idx| {
         if (!m.matchesFilter(conv)) continue;
@@ -994,7 +1118,6 @@ fn renderChatWorkspace(m: *ZaloModel, wc: *WindowContext) !AnyElement {
         const cctx = try arena.create(ConvClickCtx);
         cctx.* = .{ .model = m, .idx = idx };
 
-        // Flat-by-default conversation row: transparent at rest, subtle fill on hover/selected, ZERO borders!
         const item = try gzig.div(arena);
         _ = item.id(ElementId.fromSlice("z-conv").combine(idx))
             .row()
@@ -1009,60 +1132,70 @@ fn renderChatWorkspace(m: *ZaloModel, wc: *WindowContext) !AnyElement {
             .hoverBg(if (is_active) p.selected_bg else p.hover_bg)
             .onClick(cctx, ConvClickCtx.onClick);
 
+        // Avatar with online indicator dot
         const av = try gzig.div(arena);
-        _ = av.w(40).h(40).rounded(20).justifyCenter().itemsCenter().bg(Rgba.fromHex(conv.avatar_hex));
+        _ = av.w(42).h(42).rounded(21).justifyCenter().itemsCenter().bg(Rgba.fromHex(conv.avatar_hex));
         const av_txt = try gzig.text(arena, conv.initials[0..]);
-        _ = av_txt.fontSize(12).weight(.bold).color(Rgba.white).shrink0();
+        _ = av_txt.fontSize(13).weight(.bold).color(Rgba.white).shrink0();
         _ = try av.child(av_txt);
         _ = try item.child(av);
 
         const info = try gzig.div(arena);
-        _ = info.col().grow(1).gap(2).overflowHidden();
-        const name_trunc = try truncateUtf8(arena, conv.name, 22);
-        const name_txt = try gzig.text(arena, name_trunc);
-        _ = name_txt.fontSize(13).weight(if (is_active) .bold else .regular).color(p.text_primary).shrink0();
-        _ = try info.child(name_txt);
+        _ = info.col().grow(1).gap(3).overflowHidden();
 
-        const prev_trunc = try truncateUtf8(arena, conv.lastPreview(), 25);
+        const top_line = try gzig.div(arena);
+        _ = top_line.row().wFull().justifyBetween().itemsCenter().gap(4);
+        const name_trunc = try truncateUtf8(arena, conv.name, 19);
+        const name_txt = try gzig.text(arena, name_trunc);
+        _ = name_txt.fontSize(13.5).weight(if (is_active) .bold else .regular).color(p.text_primary).shrink0();
+        _ = try top_line.child(name_txt);
+        const time_txt = try gzig.text(arena, conv.last_time);
+        _ = time_txt.fontSize(11).color(p.text_muted).shrink0();
+        _ = try top_line.child(time_txt);
+        _ = try info.child(top_line);
+
+        const bot_line = try gzig.div(arena);
+        _ = bot_line.row().wFull().justifyBetween().itemsCenter().gap(6);
+        const prev_trunc = try truncateUtf8(arena, conv.lastPreview(), 24);
         const prev_txt = try gzig.text(arena, prev_trunc);
         _ = prev_txt.fontSize(12).color(p.text_muted).shrink0();
-        _ = try info.child(prev_txt);
-        _ = try item.child(info);
+        _ = try bot_line.child(prev_txt);
 
-        if (conv.online and !conv.is_cloud) {
+        if (conv.label_hex) |lh| {
+            const t_ic = try gzig.image(arena, m.icons.tag);
+            _ = t_ic.size(12).tint(Rgba.fromHex(lh));
+            _ = try bot_line.child(t_ic);
+        } else if (conv.online and !conv.is_cloud) {
             const on_dot = try gzig.div(arena);
             _ = on_dot.w(8).h(8).rounded(4).bg(p.online);
-            _ = try item.child(on_dot);
+            _ = try bot_line.child(on_dot);
         }
+        _ = try info.child(bot_line);
+        _ = try item.child(info);
         _ = try conv_sv.child(item);
     }
-
     _ = try sidebar.child(try conv_sv.intoAny());
     _ = try root.child(sidebar);
 
-    // 3. Main Chat Workspace (One Dark #1D2025 / Light #EBF0F7 canvas)
+    // =========================================================================
+    // 3. RIGHT CHAT WORKSPACE
+    // =========================================================================
     const main_pane = try gzig.div(arena);
     _ = main_pane.col().grow(1).hFull().bg(p.canvas_bg);
 
     if (m.conversations.items.len > 0) {
         const conv = &m.conversations.items[m.active_conv_idx];
 
-        // Header with single bottom border + semantic subtitle color (green ONLY when actually Online)
+        // Chat Header (56px, 6-icon toolbar matching reference)
         const chat_hdr = try gzig.div(arena);
-        _ = chat_hdr.row()
-            .wFull()
-            .h(60)
-            .px(18)
-            .justifyBetween()
-            .itemsCenter()
-            .bg(p.sidebar_bg);
+        _ = chat_hdr.row().wFull().h(56).px(16).justifyBetween().itemsCenter().bg(p.sidebar_bg);
         chat_hdr.style.border_widths = .{ .bottom = 1 };
         chat_hdr.style.border_color = p.border;
 
         const hdr_left = try gzig.div(arena);
         _ = hdr_left.row().gap(10).itemsCenter();
         const hdr_av = try gzig.div(arena);
-        _ = hdr_av.w(38).h(38).rounded(19).justifyCenter().itemsCenter().bg(Rgba.fromHex(conv.avatar_hex));
+        _ = hdr_av.w(36).h(36).rounded(18).justifyCenter().itemsCenter().bg(Rgba.fromHex(conv.avatar_hex));
         const hdr_av_txt = try gzig.text(arena, conv.initials[0..]);
         _ = hdr_av_txt.fontSize(12).weight(.bold).color(Rgba.white).shrink0();
         _ = try hdr_av.child(hdr_av_txt);
@@ -1071,169 +1204,313 @@ fn renderChatWorkspace(m: *ZaloModel, wc: *WindowContext) !AnyElement {
         const hdr_meta = try gzig.div(arena);
         _ = hdr_meta.col().gap(2);
         const hdr_name = try gzig.text(arena, conv.name);
-        _ = hdr_name.fontSize(15).weight(.bold).color(p.text_primary).shrink0();
+        _ = hdr_name.fontSize(14.5).weight(.bold).color(p.text_primary).shrink0();
         _ = try hdr_meta.child(hdr_name);
 
         const is_live_online = conv.online and !conv.is_cloud and std.mem.eql(u8, conv.subtitle, "Đang hoạt động");
-        const hdr_sub = try gzig.text(arena, conv.subtitle);
-        _ = hdr_sub.fontSize(12).color(if (is_live_online) p.online else p.text_muted).shrink0();
+        const hdr_sub_str = if (is_live_online) "● Đang hoạt động" else conv.subtitle;
+        const hdr_sub = try gzig.text(arena, hdr_sub_str);
+        _ = hdr_sub.fontSize(11.5).color(if (is_live_online) p.online else p.text_muted).shrink0();
         _ = try hdr_meta.child(hdr_sub);
         _ = try hdr_left.child(hdr_meta);
         _ = try chat_hdr.child(hdr_left);
 
-        // Developer GPU pill ONLY shown when Wire Inspector (`>_`) is active (F6)
-        if (m.show_inspector) {
-            const gpu_pill = try gzig.div(arena);
-            _ = gpu_pill.px(10).py(5).rounded(6).bg(t.bg).border(1, t.border);
-            const gpu_str = try std.fmt.allocPrint(arena, "GPU: {d} draws · SDF", .{wc.last_stats.draw_calls});
-            const gpu_txt = try gzig.text(arena, gpu_str);
-            _ = gpu_txt.fontSize(11).color(t.info_color).shrink0();
-            _ = try gpu_pill.child(gpu_txt);
-            _ = try chat_hdr.child(gpu_pill);
-        }
+        // 6-icon header toolbar
+        const hdr_tools = try gzig.div(arena);
+        _ = hdr_tools.row().gap(4).itemsCenter();
+        _ = try hdr_tools.child(try toolbarIcon(arena, ElementId.fromSlice("hdr-add"), m.icons.add_user, 32, 17, false, p, m, Handlers.onInsertContact));
+        _ = try hdr_tools.child(try toolbarIcon(arena, ElementId.fromSlice("hdr-board"), m.icons.board, 32, 17, m.pins_expanded, p, m, Handlers.onTogglePins));
+        _ = try hdr_tools.child(try toolbarIcon(arena, ElementId.fromSlice("hdr-search"), m.icons.search, 32, 16, m.show_chat_search, p, m, Handlers.onToggleChatSearch));
+        _ = try hdr_tools.child(try toolbarIcon(arena, ElementId.fromSlice("hdr-phone"), m.icons.phone, 32, 16, false, p, m, Handlers.onVoiceCall));
+        _ = try hdr_tools.child(try toolbarIcon(arena, ElementId.fromSlice("hdr-video"), m.icons.video, 32, 17, false, p, m, Handlers.onVideoCall));
+        _ = try hdr_tools.child(try toolbarIcon(arena, ElementId.fromSlice("hdr-panel"), m.icons.panel_right, 32, 17, m.show_info_panel, p, m, Handlers.onToggleInfoPanel));
+        _ = try chat_hdr.child(hdr_tools);
         _ = try main_pane.child(chat_hdr);
 
-        // Optional Developer Wire Inspector Strip
+        // Pinned Message Banner (matches `Message · Fixture Gallery: Fixture pinned note   [+1 pins ▾] ...`)
+        if (conv.pins.items.len > 0) {
+            const pin_bar = try gzig.div(arena);
+            _ = pin_bar.col().wFull().bg(p.sidebar_bg);
+            pin_bar.style.border_widths = .{ .bottom = 1 };
+            pin_bar.style.border_color = p.border;
+
+            const pin_top = try gzig.div(arena);
+            _ = pin_top.row().wFull().px(16).py(8).justifyBetween().itemsCenter().gap(10);
+
+            const pin_left = try gzig.div(arena);
+            _ = pin_left.row().grow(1).gap(10).itemsCenter().overflowHidden();
+            const pin_ic = try gzig.image(arena, m.icons.chat);
+            _ = pin_ic.size(16).tint(p.primary_hover);
+            _ = try pin_left.child(pin_ic);
+
+            const pin_texts = try gzig.div(arena);
+            _ = pin_texts.col().grow(1).gap(1).overflowHidden();
+            const pt_title = try gzig.text(arena, "Tin nhắn ghim");
+            _ = pt_title.fontSize(12).weight(.bold).color(p.text_primary).shrink0();
+            _ = try pin_texts.child(pt_title);
+            const first_pin = conv.pins.items[conv.pins.items.len - 1];
+            const pin_preview = try std.fmt.allocPrint(arena, "{s}: {s}", .{ first_pin.author, first_pin.text });
+            const pin_trunc = try truncateUtf8(arena, pin_preview, 68);
+            const pt_sub = try gzig.text(arena, pin_trunc);
+            _ = pt_sub.fontSize(11.5).color(p.text_muted).shrink0();
+            _ = try pin_texts.child(pt_sub);
+            _ = try pin_left.child(pin_texts);
+            _ = try pin_top.child(pin_left);
+
+            const pin_right = try gzig.div(arena);
+            _ = pin_right.row().gap(6).itemsCenter();
+            const pin_pill = try gzig.div(arena);
+            _ = pin_pill.id(ElementId.fromSlice("pin-toggle"))
+                .px(10)
+                .py(4)
+                .rounded(6)
+                .cursor(.hand)
+                .bg(p.elevated_bg)
+                .hoverBg(p.hover_bg)
+                .border(1, p.border)
+                .onClick(m, Handlers.onTogglePins);
+            const pin_cnt = try std.fmt.allocPrint(arena, "+{d} ghim {s}", .{ conv.pins.items.len, if (m.pins_expanded) "▴" else "▾" });
+            const pc_t = try gzig.text(arena, pin_cnt);
+            _ = pc_t.fontSize(11.5).color(p.text_primary).shrink0();
+            _ = try pin_pill.child(pc_t);
+            _ = try pin_right.child(pin_pill);
+            _ = try pin_top.child(pin_right);
+            _ = try pin_bar.child(pin_top);
+
+            if (m.pins_expanded) {
+                for (conv.pins.items) |pn| {
+                    const prow = try gzig.div(arena);
+                    _ = prow.row().wFull().px(42).py(5).gap(6).bg(p.input_bg);
+                    const pstr = try std.fmt.allocPrint(arena, "• {s}: {s}", .{ pn.author, pn.text });
+                    const p_l = try gzig.text(arena, pstr);
+                    _ = p_l.fontSize(11.5).color(p.text_muted).wrap(true);
+                    _ = try prow.child(p_l);
+                    _ = try pin_bar.child(prow);
+                }
+            }
+            _ = try main_pane.child(pin_bar);
+        }
+
+        // Inline Chat Search bar (toggled by header search icon)
+        if (m.show_chat_search) {
+            const cs_bar = try gzig.div(arena);
+            _ = cs_bar.row().wFull().px(16).py(7).gap(8).itemsCenter().bg(p.elevated_bg);
+            cs_bar.style.border_widths = .{ .bottom = 1 };
+            cs_bar.style.border_color = p.border;
+            const cs_ic = try gzig.image(arena, m.icons.search);
+            _ = cs_ic.size(14).tint(p.text_muted);
+            _ = try cs_bar.child(cs_ic);
+            const cs_in = try gzig.textInput(arena, ElementId.fromSlice("chat-search"), &m.chat_search_state, borderless_t);
+            _ = cs_in.w(260).h(28).grow(1).fontSize(13).placeholder("Tìm tin nhắn trong hội thoại này... (Esc để đóng)");
+            cs_in.style.border_widths = .{};
+            _ = try cs_bar.child(try cs_in.intoAny());
+            _ = try main_pane.child(cs_bar);
+        }
+
+        // Optional Dev Wire Inspector
         if (m.show_inspector) {
             const insp = try gzig.div(arena);
-            _ = insp.col()
-                .wFull()
-                .px(18)
-                .py(8)
-                .gap(3)
-                .bg(if (m.is_dark) Rgba.fromHex(0x0D1524) else Rgba.fromHex(0xEFF6FF));
+            _ = insp.row().wFull().px(16).py(6).justifyBetween().itemsCenter().bg(Rgba.fromHex(0x131D2E));
             insp.style.border_widths = .{ .bottom = 1 };
-            insp.style.border_color = ZALO_BLUE.withAlpha(0.30);
-
-            const l1 = if (m.last_frame_len > 0)
-                try std.fmt.allocPrint(
-                    arena,
-                    "ZALO API [POST /api/message/sms | {d}B | {d}us]  HEX: {s}",
-                    .{ m.last_frame_len, m.last_worker_us, m.last_frame_hex },
-                )
-            else
-                "ZALO API: Sẵn sàng gửi gói tin mã hóa AES-CBC";
-            const l1_txt = try gzig.text(arena, l1);
-            _ = l1_txt.fontSize(11).weight(.bold).color(t.info_color).shrink0();
-            _ = try insp.child(l1_txt);
-
-            if (m.status_banner.len > 0) {
-                const l2_color = if (m.friends_error.len > 0) WARN_AMBER else ONLINE_GREEN;
-                const l2_txt = try gzig.text(arena, m.status_banner);
-                _ = l2_txt.fontSize(11).color(l2_color).shrink0();
-                _ = try insp.child(l2_txt);
-            }
+            insp.style.border_color = p.primary.withAlpha(0.35);
+            const l1 = try std.fmt.allocPrint(arena, "DEV · GPU: {d} draws · Wire: {d}B ({d}us) {s}", .{
+                wc.last_stats.draw_calls,
+                m.last_frame_len,
+                m.last_worker_us,
+                m.last_frame_hex,
+            });
+            const l1_t = try gzig.text(arena, l1);
+            _ = l1_t.fontSize(11).color(DARK_PRIMARY_HOVER).shrink0();
+            _ = try insp.child(l1_t);
             _ = try main_pane.child(insp);
         }
 
-        // Message list OR helpful empty-state (F1)
+        // Toast bar (clipboard copy / call / pin feedback)
+        if (m.toast_text.len > 0) {
+            const toast = try gzig.div(arena);
+            _ = toast.row().wFull().px(16).py(6).justifyBetween().itemsCenter().bg(p.selected_bg);
+            const tt = try gzig.text(arena, m.toast_text);
+            _ = tt.fontSize(12).color(p.text_primary).shrink0();
+            _ = try toast.child(tt);
+            const td = try gzig.div(arena);
+            _ = td.id(ElementId.fromSlice("toast-x")).px(6).py(2).cursor(.hand).onClick(m, Handlers.onClearToast);
+            const tx = try gzig.text(arena, "×");
+            _ = tx.fontSize(14).color(p.text_muted).shrink0();
+            _ = try td.child(tx);
+            _ = try toast.child(td);
+            _ = try main_pane.child(toast);
+        }
+
+        // Rich Message Timeline (ScrollView supporting variable-height Text/File/Contact/Photo cards)
         if (conv.messages.items.len > 0) {
-            const msg_list = try gzig.uniformList(
-                arena,
-                ElementId.fromSlice("z-msg-list"),
-                conv.messages.items.len,
-                78.0,
-                m,
-                renderMessageRow,
-            );
-            _ = msg_list.theme(t).wFull().grow(1).state(&m.msg_scroll);
-            _ = try main_pane.child(try msg_list.intoAny());
+            const msg_sv = try gzig.scrollView(arena, ElementId.fromSlice("z-msg-sv"));
+            _ = msg_sv.theme(t).wFull().grow(1).gap(4).state(&m.msg_scroll);
+            for (conv.messages.items, 0..) |*msg, midx| {
+                if (!m.matchesChatSearch(msg)) continue;
+                _ = try msg_sv.child(try renderRichMessage(m, msg, midx, arena, p));
+            }
+            _ = try main_pane.child(try msg_sv.intoAny());
         } else {
             const empty_box = try gzig.div(arena);
             _ = empty_box.col().wFull().grow(1).justifyCenter().itemsCenter().gap(10).p(24);
             const em_icon_wrap = try gzig.div(arena);
-            _ = em_icon_wrap.w(56).h(56).rounded(28).justifyCenter().itemsCenter().bg(ZALO_BLUE.withAlpha(0.10));
+            _ = em_icon_wrap.w(54).h(54).rounded(27).justifyCenter().itemsCenter().bg(p.primary.withAlpha(0.12));
             const em_ic = try gzig.image(arena, m.icons.chat);
-            _ = em_ic.size(28).tint(ZALO_BLUE);
+            _ = em_ic.size(26).tint(p.primary_hover);
             _ = try em_icon_wrap.child(em_ic);
             _ = try empty_box.child(em_icon_wrap);
 
             const em_title = try std.fmt.allocPrint(arena, "Bắt đầu trò chuyện với {s}", .{conv.name});
-            const em_t_lbl = try gzig.text(arena, em_title);
-            _ = em_t_lbl.fontSize(15).weight(.bold).color(t.text).shrink0();
-            _ = try empty_box.child(em_t_lbl);
+            const em_t = try gzig.text(arena, em_title);
+            _ = em_t.fontSize(15).weight(.bold).color(p.text_primary).shrink0();
+            _ = try empty_box.child(em_t);
 
-            const em_hint = try gzig.text(arena, "Gõ tin nhắn ở ô bên dưới và nhấn Enter để gửi ngay qua Zalo");
-            _ = em_hint.fontSize(13).color(t.text_muted).shrink0();
+            const em_hint = try gzig.text(arena, "Nhấn Enter để gửi tin nhắn, hoặc bấm '...' để đính kèm tệp, danh thiếp & ảnh");
+            _ = em_hint.fontSize(12.5).color(p.text_muted).shrink0();
             _ = try empty_box.child(em_hint);
             _ = try main_pane.child(empty_box);
         }
 
-        // Unified single-pill composer: borderless TextInput + integrated Send button
+        // Quick-Attach Strip (toggled by `...` button in composer)
+        if (m.show_attach_menu) {
+            const att = try gzig.div(arena);
+            _ = att.row().wFull().px(14).py(8).gap(8).itemsCenter().bg(p.elevated_bg);
+            att.style.border_widths = .{ .top = 1 };
+            att.style.border_color = p.border;
+
+            const att_items = [_]struct { id: []const u8, label: []const u8, cb: *const fn (?*anyopaque, *WindowContext) void }{
+                .{ .id = "att-file", .label = "+ Thẻ tệp PDF", .cb = Handlers.onInsertFile },
+                .{ .id = "att-card", .label = "+ Danh thiếp", .cb = Handlers.onInsertContact },
+                .{ .id = "att-photo", .label = "+ Thẻ ảnh", .cb = Handlers.onInsertPhoto },
+                .{ .id = "att-pin", .label = "+ Ghim tin cuối", .cb = Handlers.onPinLast },
+            };
+            for (att_items) |ai| {
+                const chip = try gzig.div(arena);
+                _ = chip.id(ElementId.fromSlice(ai.id))
+                    .px(10)
+                    .py(5)
+                    .rounded(6)
+                    .cursor(.hand)
+                    .bg(p.input_bg)
+                    .hoverBg(p.hover_bg)
+                    .border(1, p.border)
+                    .onClick(m, ai.cb);
+                const cl = try gzig.text(arena, ai.label);
+                _ = cl.fontSize(12).color(p.text_primary).shrink0();
+                _ = try chip.child(cl);
+                _ = try att.child(chip);
+            }
+            _ = try main_pane.child(att);
+        }
+
+        // Bottom Composer Bar (matches reference: `...` | borderless input | Smile + ThumbsUp/Send)
         const composer_bar = try gzig.div(arena);
-        _ = composer_bar.row().wFull().px(16).py(10).itemsCenter().bg(p.sidebar_bg);
+        _ = composer_bar.row().wFull().px(12).py(8).gap(8).itemsCenter().bg(p.sidebar_bg);
         composer_bar.style.border_widths = .{ .top = 1 };
         composer_bar.style.border_color = p.border;
 
-        const composer_pill = try gzig.div(arena);
-        _ = composer_pill.row()
-            .wFull()
-            .px(10)
-            .py(5)
-            .gap(8)
-            .itemsCenter()
-            .rounded(12)
-            .bg(p.input_bg)
-            .border(1, p.border.withAlpha(0.70));
+        _ = try composer_bar.child(try toolbarIcon(arena, ElementId.fromSlice("comp-dots"), m.icons.dots, 32, 16, m.show_attach_menu, p, m, Handlers.onToggleAttachMenu));
 
         const comp_input = try gzig.textInput(arena, ElementId.fromSlice("z-composer"), &m.composer_state, borderless_t);
-        _ = comp_input.w(300).h(32).grow(1).fontSize(13.5).placeholder("Nhập tin nhắn... (nhấn Enter để gửi)");
+        _ = comp_input.w(300).h(32).grow(1).fontSize(13.5).placeholder("Nhấn Enter để gửi, Shift + Enter để xuống dòng");
         comp_input.style.border_widths = .{};
         comp_input.style.padding = .{ .top = 4, .bottom = 4, .left = 4, .right = 4 };
-        _ = try composer_pill.child(try comp_input.intoAny());
+        _ = try composer_bar.child(try comp_input.intoAny());
 
-        const send_box = try gzig.div(arena);
-        _ = send_box.id(ElementId.fromSlice("z-send"))
-            .row()
-            .px(14)
-            .py(7)
-            .gap(6)
+        _ = try composer_bar.child(try toolbarIcon(arena, ElementId.fromSlice("comp-smile"), m.icons.smile, 32, 18, false, p, m, Handlers.onToggleAttachMenu));
+
+        const has_text = std.mem.trim(u8, m.composer_state.textSlice(), " \t\r\n").len > 0;
+        const send_btn = try gzig.div(arena);
+        _ = send_btn.id(ElementId.fromSlice("z-send"))
+            .w(34)
+            .h(34)
             .rounded(8)
+            .justifyCenter()
             .itemsCenter()
             .cursor(.hand)
-            .bg(p.primary)
-            .hoverBg(p.primary_hover)
-            .focusable(m.send_btn_fh, "SendButton")
-            .focusBorder(Rgba.white)
+            .bg(if (has_text) p.primary else Rgba.transparent)
+            .hoverBg(if (has_text) p.primary_hover else p.hover_bg)
+            .focusable(m.send_btn_fh, "SendBtn")
             .onClick(m, Handlers.onSend);
-        const send_ic = try gzig.image(arena, m.icons.send);
-        _ = send_ic.size(15).tint(Rgba.white);
-        _ = try send_box.child(send_ic);
-        const send_lbl = try gzig.text(arena, "Gửi");
-        _ = send_lbl.fontSize(13).weight(.bold).color(Rgba.white).shrink0();
-        _ = try send_box.child(send_lbl);
-        _ = try composer_pill.child(send_box);
+        const sb_ic = try gzig.image(arena, if (has_text) m.icons.send else m.icons.thumb_up);
+        _ = sb_ic.size(18).tint(if (has_text) Rgba.white else WARN_AMBER);
+        _ = try send_btn.child(sb_ic);
+        _ = try composer_bar.child(send_btn);
 
-        _ = try composer_bar.child(composer_pill);
         _ = try main_pane.child(composer_bar);
     } else {
         const empty_wrap = try gzig.div(arena);
         _ = empty_wrap.col().wFull().grow(1).justifyCenter().itemsCenter().gap(8);
-        const em_lbl = try gzig.text(arena, if (m.friends_loading) "Đang tải danh bạ Zalo..." else "Chọn một liên hệ để bắt đầu nhắn tin");
-        _ = em_lbl.fontSize(14).color(t.text_muted).shrink0();
+        const em_lbl = try gzig.text(arena, if (m.friends_loading) "Đang kết nối máy chủ Zalo..." else "Chọn một liên hệ để bắt đầu nhắn tin");
+        _ = em_lbl.fontSize(14).color(p.text_muted).shrink0();
         _ = try empty_wrap.child(em_lbl);
         _ = try main_pane.child(empty_wrap);
     }
-
     _ = try root.child(main_pane);
+
+    // =========================================================================
+    // 4. OPTIONAL RIGHT INFO DRAWER (260px, toggled by header right-most icon)
+    // =========================================================================
+    if (m.show_info_panel and m.conversations.items.len > 0) {
+        const conv = &m.conversations.items[m.active_conv_idx];
+        const drawer = try gzig.div(arena);
+        _ = drawer.col().w(260).hFull().p(16).gap(14).bg(p.sidebar_bg);
+        drawer.style.border_widths = .{ .left = 1 };
+        drawer.style.border_color = p.border;
+
+        const d_hdr = try gzig.text(arena, "Thông tin hội thoại");
+        _ = d_hdr.fontSize(14).weight(.bold).color(p.text_primary).shrink0();
+        _ = try drawer.child(d_hdr);
+
+        const prof = try gzig.div(arena);
+        _ = prof.col().wFull().py(10).gap(8).itemsCenter();
+        const pav = try gzig.div(arena);
+        _ = pav.w(56).h(56).rounded(28).justifyCenter().itemsCenter().bg(Rgba.fromHex(conv.avatar_hex));
+        const pi = try gzig.text(arena, conv.initials[0..]);
+        _ = pi.fontSize(18).weight(.bold).color(Rgba.white).shrink0();
+        _ = try pav.child(pi);
+        _ = try prof.child(pav);
+        const pname = try gzig.text(arena, conv.name);
+        _ = pname.fontSize(14).weight(.bold).color(p.text_primary).shrink0();
+        _ = try prof.child(pname);
+        const psub = try gzig.text(arena, conv.subtitle);
+        _ = psub.fontSize(12).color(p.text_muted).wrap(true);
+        _ = try prof.child(psub);
+        _ = try drawer.child(prof);
+
+        const pin_hdr = try gzig.text(arena, "Tin nhắn đã ghim");
+        _ = pin_hdr.fontSize(12).weight(.bold).color(p.text_muted).shrink0();
+        _ = try drawer.child(pin_hdr);
+
+        const pin_stat = try std.fmt.allocPrint(arena, "{d} ghi chú ghim · {d} tin nhắn", .{ conv.pins.items.len, conv.messages.items.len });
+        const ps_t = try gzig.text(arena, pin_stat);
+        _ = ps_t.fontSize(12).color(p.text_primary).shrink0();
+        _ = try drawer.child(ps_t);
+
+        const pg_btn = try gzig.button(arena, ElementId.fromSlice("drawer-pg"), "Cài đặt Privacy Guard");
+        _ = pg_btn.theme(t).paddingXY(12, 6).fontSize(12).onClick(m, Handlers.onOpenSettings);
+        _ = try drawer.child(try pg_btn.intoAny());
+
+        _ = try root.child(drawer);
+    }
+
     _ = try frame.child(root);
 
-    // Floating hover tooltip for Left Nav Rail (F2)
     if (tooltip_text) |tip| {
         const tip_wrap = try gzig.div(arena);
-        _ = tip_wrap.absolute().left(66).top(tooltip_y).zIndex(250);
+        _ = tip_wrap.absolute().left(62).top(tooltip_y).zIndex(250);
         const tp = try gzig.tooltip(arena, tip);
         _ = tp.theme(t);
         _ = try tip_wrap.child(try tp.intoAny());
         _ = try frame.child(tip_wrap);
     }
 
-    try appendSettingsModal(frame, m, arena, t);
+    try appendSettingsModal(frame, m, arena, t, p);
     try appendLogoutConfirmModal(frame, m, arena, t);
     return try frame.intoAny();
 }
 
-fn appendSettingsModal(root: *gzig.Div, m: *ZaloModel, arena: std.mem.Allocator, t: *const gzig.Theme) !void {
+fn appendSettingsModal(root: *gzig.Div, m: *ZaloModel, arena: std.mem.Allocator, t: *const gzig.Theme, p: CtdoPalette) !void {
     const settings_modal = try gzig.modal(arena, ElementId.fromSlice("z-settings-modal"), m.show_settings_modal);
     _ = settings_modal.title("Privacy Guard & Tài khoản")
         .w(440)
@@ -1242,7 +1519,7 @@ fn appendSettingsModal(root: *gzig.Div, m: *ZaloModel, arena: std.mem.Allocator,
 
     if (m.show_settings_modal) {
         const desc = try gzig.text(arena, "Ngăn gửi trạng thái hoạt động từ máy tính này lên máy chủ Zalo:");
-        _ = desc.fontSize(12).color(t.text_muted).wrap(true);
+        _ = desc.fontSize(12).color(p.text_muted).wrap(true);
         _ = try settings_modal.child(desc);
 
         const t1 = try gzig.toggle(arena, ElementId.fromSlice("pg-typing"), "Chặn trạng thái 'Đang nhập...' (typing)", m.privacy.block_typing);
@@ -1259,26 +1536,17 @@ fn appendSettingsModal(root: *gzig.Div, m: *ZaloModel, arena: std.mem.Allocator,
 
         if (m.session) |s| {
             const sess_box = try gzig.div(arena);
-            _ = sess_box.col().wFull().p(10).gap(4).rounded(8).bg(t.bg).border(1, t.border);
+            _ = sess_box.col().wFull().p(10).gap(4).rounded(8).bg(p.input_bg).border(1, p.border);
             const s1 = try std.fmt.allocPrint(arena, "Tài khoản: {s}", .{s.display_name});
             const s1_txt = try gzig.text(arena, s1);
-            _ = s1_txt.fontSize(12).weight(.bold).color(t.text).shrink0();
+            _ = s1_txt.fontSize(12).weight(.bold).color(p.text_primary).shrink0();
             _ = try sess_box.child(s1_txt);
-
-            if (m.show_inspector) {
-                const s2 = try std.fmt.allocPrint(arena, "UID: {s} · ZPW_VER={s} · {s}", .{ s.uid, protocol.ZPW_VER, s.friend_host });
-                const s2_txt = try gzig.text(arena, s2);
-                _ = s2_txt.fontSize(11).color(t.text_muted).wrap(true);
-                _ = try sess_box.child(s2_txt);
-            } else {
-                const s2_txt = try gzig.text(arena, "Phiên đăng nhập đang hoạt động · Nhấn Esc để đóng");
-                _ = s2_txt.fontSize(11).color(ONLINE_GREEN).shrink0();
-                _ = try sess_box.child(s2_txt);
-            }
+            const s2_txt = try gzig.text(arena, "Phiên đăng nhập đang hoạt động · Nhấn Esc để đóng");
+            _ = s2_txt.fontSize(11).color(p.online).shrink0();
+            _ = try sess_box.child(s2_txt);
             _ = try settings_modal.child(sess_box);
         }
 
-        // Right-aligned modal footer (F8)
         const foot = try gzig.div(arena);
         _ = foot.row().wFull().itemsCenter();
         const sp = try gzig.div(arena);
@@ -1292,7 +1560,6 @@ fn appendSettingsModal(root: *gzig.Div, m: *ZaloModel, arena: std.mem.Allocator,
     _ = try root.child(try settings_modal.intoAny());
 }
 
-/// Logout confirmation modal (F3 — prevents accidental 1-click session deletion).
 fn appendLogoutConfirmModal(root: *gzig.Div, m: *ZaloModel, arena: std.mem.Allocator, t: *const gzig.Theme) !void {
     const logout_modal = try gzig.modal(arena, ElementId.fromSlice("z-logout-modal"), m.show_logout_modal);
     _ = logout_modal.title("Đăng xuất khỏi Zalo?")

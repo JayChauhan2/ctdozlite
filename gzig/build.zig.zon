@@ -1,0 +1,16 @@
+.{
+    .name = .ctdozlite_gzig,
+    .version = "0.1.0",
+    .fingerprint = 0x4589183d31eb060b,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .gzig = .{
+            .path = "../../reference/GZig",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

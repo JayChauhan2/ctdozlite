@@ -1,4 +1,0 @@
-name: "ctdozlite CodeQL Config"
-paths-ignore:
-  - tests/**
-  - src/bin/**

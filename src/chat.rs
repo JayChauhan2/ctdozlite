@@ -3596,9 +3596,674 @@ pub(crate) async fn send_message_with_client_id_and_effect(
     Ok(resp)
 }
 
+/// Special Zalo wire UID used for `@All` group mentions.
+pub const MENTION_ALL_UID: &str = "-1";
+
+/// One outgoing group `@mention` token in Zalo wire format (`mentionInfo` entry).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutgoingMention {
+    pub pos: usize,
+    pub uid: String,
+    pub len: usize,
+    #[serde(rename = "type")]
+    pub mention_type: u8,
+}
+
+/// Pending mention recorded in the composer before final UTF-16 offset resolution.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComposerMention {
+    pub uid: String,
+    pub display_name: String,
+    /// Optional 0-based char offset of `@display_name` inside the raw composer text so
+    /// edits can shift surviving mentions and drop deleted duplicate-name tags accurately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_start: Option<usize>,
+}
+
+fn mention_span_at_char_start(
+    text: &str,
+    char_start: usize,
+    tag_text: &str,
+) -> Option<(usize, usize)> {
+    if tag_text.len() < 2 {
+        return None;
+    }
+    let byte_start = text.char_indices().nth(char_start).map(|(b, _)| b)?;
+    if !text[byte_start..].starts_with(tag_text) {
+        return None;
+    }
+    let byte_end = byte_start + tag_text.len();
+    if is_mention_start_boundary(text, byte_start) && is_mention_end_boundary(text, byte_end) {
+        Some((byte_start, byte_end))
+    } else {
+        None
+    }
+}
+
+fn count_exact_mention_spans(text: &str, name: &str) -> usize {
+    let clean = name.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return 0;
+    }
+    let tag = format!("@{clean}");
+    let mut occupied = Vec::new();
+    while let Some(span) = find_unoccupied_mention_span(text, &tag, &occupied) {
+        occupied.push(span);
+    }
+    occupied.len()
+}
+
+/// Update tracked composer mention char offsets after a text edit (`prev_text` -> `new_text`).
+/// Entries whose `@display_name` span was modified or deleted are dropped; entries after the
+/// edited region shift by the character delta so deleting the first duplicate-name tag keeps
+/// the remaining member's UID intact.
+pub fn adjust_composer_mentions_for_text_edit(
+    mentions: &mut Vec<ComposerMention>,
+    prev_text: &str,
+    new_text: &str,
+) {
+    adjust_composer_mentions_for_text_edit_with_cursor(mentions, prev_text, new_text, None);
+}
+
+/// Update tracked composer mention char offsets using the post-edit cursor
+/// character index when available to disambiguate edits on adjacent identical tags.
+pub fn adjust_composer_mentions_for_text_edit_with_cursor(
+    mentions: &mut Vec<ComposerMention>,
+    prev_text: &str,
+    new_text: &str,
+    cursor_after: Option<usize>,
+) {
+    if mentions.is_empty() || prev_text == new_text {
+        return;
+    }
+    if new_text.is_empty() {
+        mentions.clear();
+        return;
+    }
+    let old_chars: Vec<char> = prev_text.chars().collect();
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let old_len = old_chars.len();
+    let new_len = new_chars.len();
+    let mut prefix = 0usize;
+    while prefix < old_len && prefix < new_len && old_chars[prefix] == new_chars[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_len - prefix)
+        && suffix < (new_len - prefix)
+        && old_chars[old_len - 1 - suffix] == new_chars[new_len - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut old_end = old_len - suffix;
+    let mut new_end = new_len - suffix;
+    if let Some(c) = cursor_after {
+        if new_len < old_len {
+            let del = old_len - new_len;
+            if c < prefix
+                && c <= new_len
+                && old_chars[..c] == new_chars[..c]
+                && old_chars[c + del..] == new_chars[c..]
+            {
+                prefix = c;
+                old_end = c + del;
+                new_end = c;
+            }
+        } else if new_len > old_len {
+            let ins = new_len - old_len;
+            if c >= ins && c <= new_len {
+                let s = c - ins;
+                if s < prefix
+                    && old_chars[..s] == new_chars[..s]
+                    && old_chars[s..] == new_chars[c..]
+                {
+                    prefix = s;
+                    old_end = s;
+                    new_end = c;
+                }
+            }
+        }
+    }
+    let delta = new_end as isize - old_end as isize;
+
+    let mut unanchored_kept: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    mentions.retain_mut(|entry| {
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if entry.uid.trim().is_empty() || name.is_empty() {
+            return false;
+        }
+        let tag = format!("@{name}");
+        if let Some(start) = entry.char_start {
+            let span_len = 1 + name.chars().count();
+            let end = start.saturating_add(span_len);
+            let shifted = if end <= prefix {
+                Some(start)
+            } else if start >= old_end {
+                start.checked_add_signed(delta)
+            } else {
+                None
+            };
+            match shifted {
+                Some(new_start)
+                    if mention_span_at_char_start(new_text, new_start, &tag).is_some() =>
+                {
+                    entry.char_start = Some(new_start);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            let max_occ = count_exact_mention_spans(new_text, name);
+            let seen = unanchored_kept.entry(name.to_string()).or_insert(0);
+            if *seen < max_occ {
+                *seen += 1;
+                true
+            } else {
+                false
+            }
+        }
+    });
+}
+
+fn is_mention_start_boundary(text: &str, at_byte: usize) -> bool {
+    if at_byte == 0 {
+        return true;
+    }
+    text[..at_byte].chars().next_back().is_some_and(|ch| {
+        ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '"' | '\'' | '<' | '`')
+    })
+}
+
+fn is_mention_end_boundary(text: &str, end_byte: usize) -> bool {
+    if end_byte >= text.len() {
+        return true;
+    }
+    text[end_byte..]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_alphanumeric() && ch != '_')
+}
+
+fn find_unoccupied_mention_span(
+    text: &str,
+    tag_text: &str,
+    occupied: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    if tag_text.len() < 2 {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(tag_text) {
+        let start = search_from + rel;
+        let end = start + tag_text.len();
+        let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
+        if !overlaps && is_mention_start_boundary(text, start) && is_mention_end_boundary(text, end)
+        {
+            return Some((start, end));
+        }
+        search_from = start + 1;
+    }
+    None
+}
+
+fn find_all_unoccupied_at_all_spans(text: &str, occupied: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'@' && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"all") {
+            let start = i;
+            let end = i + 4;
+            let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s)
+                || out.iter().any(|&(s, e)| start < e && end > s);
+            if !overlaps
+                && is_mention_start_boundary(text, start)
+                && is_mention_end_boundary(text, end)
+            {
+                out.push((start, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn filter_valid_outgoing_mentions(
+    clean_text: &str,
+    mentions: &[OutgoingMention],
+) -> Vec<OutgoingMention> {
+    let total_utf16 = clean_text.encode_utf16().count();
+    let mut sorted: Vec<OutgoingMention> = mentions
+        .iter()
+        .filter(|m| {
+            !m.uid.trim().is_empty()
+                && m.len > 0
+                && m.pos.checked_add(m.len).is_some_and(|end| end <= total_utf16)
+        })
+        .cloned()
+        .collect();
+    sorted.sort_by_key(|m| (m.pos, std::cmp::Reverse(m.len)));
+    let mut valid = Vec::with_capacity(sorted.len());
+    let mut last_end = 0usize;
+    let mut total_len = 0usize;
+    for mut m in sorted {
+        if m.pos < last_end {
+            continue;
+        }
+        if total_len.saturating_add(m.len) > total_utf16 {
+            break;
+        }
+        m.mention_type = if m.uid == MENTION_ALL_UID { 1 } else { 0 };
+        last_end = m.pos + m.len;
+        total_len += m.len;
+        valid.push(m);
+    }
+    valid
+}
+
+/// Resolve composer-selected and manually typed `@All` / `@MemberName` tokens into Zalo UTF-16 mentions.
+pub fn resolve_outgoing_mentions(
+    clean_text: &str,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    if clean_text.is_empty() || !clean_text.contains('@') {
+        return Vec::new();
+    }
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut raw: Vec<OutgoingMention> = Vec::new();
+
+    let mut ordered_selected: Vec<(usize, &ComposerMention)> = selected.iter().enumerate().collect();
+    ordered_selected.sort_by_key(|(idx, e)| {
+        (
+            std::cmp::Reverse(e.display_name.trim().trim_start_matches('@').trim().len()),
+            *idx,
+        )
+    });
+    let mut deferred_selected: Vec<&ComposerMention> = Vec::new();
+    for (_, entry) in ordered_selected {
+        let uid = entry.uid.trim();
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        if let Some(char_start) = entry.char_start {
+            let tag = format!("@{name}");
+            if let Some((start, end)) = mention_span_at_char_start(clean_text, char_start, &tag) {
+                let overlaps = occupied.iter().any(|&(s, e)| start < e && end > s);
+                if !overlaps {
+                    occupied.push((start, end));
+                    let pos = clean_text[..start].encode_utf16().count();
+                    let len = clean_text[start..end].encode_utf16().count();
+                    raw.push(OutgoingMention {
+                        pos,
+                        uid: uid.to_string(),
+                        len,
+                        mention_type: if uid == MENTION_ALL_UID { 1 } else { 0 },
+                    });
+                    continue;
+                }
+            }
+        }
+        deferred_selected.push(entry);
+    }
+    for entry in deferred_selected {
+        let uid = entry.uid.trim();
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if uid.is_empty() || name.is_empty() {
+            continue;
+        }
+        let tag = format!("@{name}");
+        if let Some((start, end)) = find_unoccupied_mention_span(clean_text, &tag, &occupied) {
+            occupied.push((start, end));
+            let pos = clean_text[..start].encode_utf16().count();
+            let len = clean_text[start..end].encode_utf16().count();
+            raw.push(OutgoingMention {
+                pos,
+                uid: uid.to_string(),
+                len,
+                mention_type: if uid == MENTION_ALL_UID { 1 } else { 0 },
+            });
+        }
+    }
+
+    for (start, end) in find_all_unoccupied_at_all_spans(clean_text, &occupied) {
+        occupied.push((start, end));
+        let pos = clean_text[..start].encode_utf16().count();
+        let len = clean_text[start..end].encode_utf16().count();
+        raw.push(OutgoingMention {
+            pos,
+            uid: MENTION_ALL_UID.to_string(),
+            len,
+            mention_type: 1,
+        });
+    }
+
+    let mut sorted_members: Vec<&SidebarMember> = members
+        .iter()
+        .filter(|m| !m.id.trim().is_empty() && !m.name.trim().is_empty())
+        .collect();
+    sorted_members.sort_by_key(|m| std::cmp::Reverse(m.name.trim().len()));
+    for member in sorted_members {
+        let name = member.name.trim().trim_start_matches('@').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let tag = format!("@{name}");
+        while let Some((start, end)) = find_unoccupied_mention_span(clean_text, &tag, &occupied) {
+            occupied.push((start, end));
+            let pos = clean_text[..start].encode_utf16().count();
+            let len = clean_text[start..end].encode_utf16().count();
+            let uid = member.id.trim().to_string();
+            let mention_type = if uid == MENTION_ALL_UID { 1 } else { 0 };
+            raw.push(OutgoingMention {
+                pos,
+                uid,
+                len,
+                mention_type,
+            });
+        }
+    }
+
+    filter_valid_outgoing_mentions(clean_text, &raw)
+}
+
+/// Return `true` when `text` already contains an exact boundary-delimited `@name` mention.
+pub fn has_exact_mention_tag(text: &str, name: &str) -> bool {
+    let clean = name.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let tag = format!("@{clean}");
+    find_unoccupied_mention_span(text, &tag, &[]).is_some()
+}
+
+fn mentions_slice_at_tokens(text: &str, mentions: &[OutgoingMention]) -> bool {
+    let valid = filter_valid_outgoing_mentions(text, mentions);
+    if valid.len() != mentions.len() || valid.is_empty() {
+        return false;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    valid.iter().all(|m| {
+        utf16
+            .get(m.pos..m.pos + m.len)
+            .and_then(|slice| String::from_utf16(slice).ok())
+            .is_some_and(|tok| tok.starts_with('@') && tok.len() >= 2)
+    })
+}
+
+fn realign_outgoing_mentions(
+    src_text: &str,
+    dst_text: &str,
+    mentions: &[OutgoingMention],
+) -> Vec<OutgoingMention> {
+    if mentions.is_empty() || dst_text.is_empty() {
+        return Vec::new();
+    }
+    if src_text == dst_text {
+        return filter_valid_outgoing_mentions(dst_text, mentions);
+    }
+    let src_valid = filter_valid_outgoing_mentions(src_text, mentions);
+    if src_valid.is_empty() {
+        return if mentions_slice_at_tokens(dst_text, mentions) {
+            filter_valid_outgoing_mentions(dst_text, mentions)
+        } else {
+            Vec::new()
+        };
+    }
+    let src_utf16: Vec<u16> = src_text.encode_utf16().collect();
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    let mut aligned: Vec<OutgoingMention> = Vec::with_capacity(src_valid.len());
+    for m in &src_valid {
+        let Some(slice) = src_utf16.get(m.pos..m.pos + m.len) else {
+            continue;
+        };
+        let Ok(tag_text) = String::from_utf16(slice) else {
+            continue;
+        };
+        if !tag_text.starts_with('@') {
+            continue;
+        }
+        if let Some((start, end)) = find_unoccupied_mention_span(dst_text, &tag_text, &occupied) {
+            occupied.push((start, end));
+            let pos = dst_text[..start].encode_utf16().count();
+            let len = dst_text[start..end].encode_utf16().count();
+            aligned.push(OutgoingMention {
+                pos,
+                uid: m.uid.clone(),
+                len,
+                mention_type: if m.uid == MENTION_ALL_UID { 1 } else { 0 },
+            });
+        }
+    }
+    filter_valid_outgoing_mentions(dst_text, &aligned)
+}
+
+/// Strip markdown RTF markers first so mention UTF-16 offsets align with the wire `message` body.
+pub fn resolve_outgoing_mentions_for_raw_text(
+    raw_text: &str,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    resolve_outgoing_mentions_for_raw_text_with_effect(raw_text, None, selected, members)
+}
+
+/// Strip markdown RTF markers using the same optional [`TextEffect`] as the wire sender so
+/// styled messages never drop valid mentions when formatting markers change text length.
+pub fn resolve_outgoing_mentions_for_raw_text_with_effect(
+    raw_text: &str,
+    text_effect: Option<&TextEffect>,
+    selected: &[ComposerMention],
+    members: &[SidebarMember],
+) -> Vec<OutgoingMention> {
+    let (clean_text, _) = extract_zalo_rtf_text_properties_with_effect(raw_text, text_effect);
+    resolve_outgoing_mentions(&clean_text, selected, members)
+}
+
+/// Reconstruct [`ComposerMention`] identities from an outgoing mention list so failed sends
+/// can restore selected UIDs (including duplicate display names) for retry.
+pub fn composer_mentions_from_outgoing(
+    raw_text: &str,
+    text_effect: Option<&TextEffect>,
+    mentions: &[OutgoingMention],
+) -> Vec<ComposerMention> {
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    let (clean_text, _) = extract_zalo_rtf_text_properties_with_effect(raw_text, text_effect);
+    let source_text = if mentions_slice_at_tokens(&clean_text, mentions) {
+        clean_text.as_str()
+    } else if mentions_slice_at_tokens(raw_text, mentions) {
+        raw_text
+    } else {
+        clean_text.as_str()
+    };
+    let valid = filter_valid_outgoing_mentions(source_text, mentions);
+    let raw_aligned = if source_text != raw_text && mentions_slice_at_tokens(source_text, &valid) {
+        realign_outgoing_mentions(source_text, raw_text, &valid)
+    } else {
+        valid
+    };
+    let utf16: Vec<u16> = raw_text.encode_utf16().collect();
+    let mut out = Vec::with_capacity(raw_aligned.len());
+    for m in raw_aligned {
+        let Some(slice) = utf16.get(m.pos..m.pos + m.len) else {
+            continue;
+        };
+        let Ok(raw_tag) = String::from_utf16(slice) else {
+            continue;
+        };
+        let name = raw_tag.trim().trim_start_matches('@').trim();
+        if !name.is_empty() {
+            let char_start = utf16
+                .get(..m.pos)
+                .and_then(|prefix| String::from_utf16(prefix).ok())
+                .map(|prefix_str| prefix_str.chars().count());
+            out.push(ComposerMention {
+                uid: m.uid,
+                display_name: name.to_string(),
+                char_start,
+            });
+        }
+    }
+    out
+}
+
+/// Serialize valid outgoing mentions to the JSON string expected by Zalo's `mentionInfo` field.
+pub fn outgoing_mentions_to_wire_json(
+    clean_text: &str,
+    mentions: &[OutgoingMention],
+) -> Option<String> {
+    let valid = filter_valid_outgoing_mentions(clean_text, mentions);
+    if valid.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&valid).ok()
+}
+
+/// Align outgoing mentions onto the unstripped group-link `msg` caption and serialize `mentionInfo`.
+pub fn build_group_link_mention_info(msg_str: &str, mentions: &[OutgoingMention]) -> String {
+    if mentions.is_empty() {
+        return "[]".to_string();
+    }
+    let (rtf_clean, _) = extract_zalo_rtf_text_properties(msg_str);
+    let aligned = if rtf_clean != msg_str && mentions_slice_at_tokens(&rtf_clean, mentions) {
+        realign_outgoing_mentions(&rtf_clean, msg_str, mentions)
+    } else {
+        filter_valid_outgoing_mentions(msg_str, mentions)
+    };
+    outgoing_mentions_to_wire_json(msg_str, &aligned).unwrap_or_else(|| "[]".to_string())
+}
+
+/// Attach outgoing mention metadata to an optimistic local `ChatMessage` for immediate highlight/profile lookup.
+pub fn apply_outgoing_mentions_to_message(
+    msg: &mut ChatMessage,
+    raw_text: &str,
+    mentions: &[OutgoingMention],
+) {
+    if mentions.is_empty() {
+        return;
+    }
+    let (wire_clean, _) =
+        extract_zalo_rtf_text_properties_with_effect(raw_text, msg.text_effect.as_ref());
+    let display_mentions = if wire_clean != msg.text && mentions_slice_at_tokens(&wire_clean, mentions)
+    {
+        realign_outgoing_mentions(&wire_clean, &msg.text, mentions)
+    } else {
+        filter_valid_outgoing_mentions(&msg.text, mentions)
+    };
+    if display_mentions.is_empty() {
+        return;
+    }
+    if let Ok(val) = serde_json::to_value(&display_mentions) {
+        msg.wire_ref.fields.insert("mentions".into(), val);
+    }
+    let utf16: Vec<u16> = msg.text.encode_utf16().collect();
+    for m in &display_mentions {
+        if m.uid == MENTION_ALL_UID {
+            continue;
+        }
+        if let Some(slice) = utf16.get(m.pos..m.pos + m.len) {
+            if let Ok(raw_tag) = String::from_utf16(slice) {
+                let name = raw_tag.trim().trim_start_matches('@').trim();
+                if !name.is_empty() {
+                    msg.resolved_mention_uids
+                        .insert(name.to_string(), m.uid.clone());
+                }
+            }
+        }
+    }
+}
+
+/// Build the group endpoint path (`/api/group/mention` vs `/api/group/sendmsg`) and plaintext params body.
+pub fn build_group_text_payload(
+    grid: &str,
+    text: &str,
+    now: u64,
+    imei: &str,
+    mentions: &[OutgoingMention],
+) -> (&'static str, Value) {
+    build_group_text_payload_with_effect(grid, text, now, imei, mentions, None)
+}
+
+/// Build the group endpoint path and body with optional [`TextEffect`] and `@mention` metadata.
+pub fn build_group_text_payload_with_effect(
+    grid: &str,
+    text: &str,
+    now: u64,
+    imei: &str,
+    mentions: &[OutgoingMention],
+    text_effect: Option<&TextEffect>,
+) -> (&'static str, Value) {
+    let clean_grid = canonical_group_id(grid);
+    let (clean_text, text_props_opt) =
+        extract_zalo_rtf_text_properties_with_effect(text, text_effect);
+    let aligned_mentions = if text_effect.is_some()
+        && !mentions.is_empty()
+        && !mentions_slice_at_tokens(&clean_text, mentions)
+    {
+        let (plain_clean, _) = extract_zalo_rtf_text_properties(text);
+        if plain_clean != clean_text && mentions_slice_at_tokens(&plain_clean, mentions) {
+            realign_outgoing_mentions(&plain_clean, &clean_text, mentions)
+        } else {
+            mentions.to_vec()
+        }
+    } else {
+        mentions.to_vec()
+    };
+    let mention_info = outgoing_mentions_to_wire_json(&clean_text, &aligned_mentions);
+    let mut body = obj(&[
+        ("grid", json!(clean_grid)),
+        ("message", json!(clean_text)),
+        ("clientId", json!(now)),
+        ("imei", json!(imei)),
+        ("visibility", json!(0)),
+    ]);
+    let endpoint = if let Some(mi) = mention_info {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("mentionInfo".into(), json!(mi));
+            map.insert("ttl".into(), json!(0));
+        }
+        "/api/group/mention"
+    } else {
+        "/api/group/sendmsg"
+    };
+    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
+        map.insert("textProperties".into(), json!(tp));
+    }
+    (endpoint, body)
+}
+
 /// Send a group text message: `POST {domains.group}/api/group/sendmsg?{common}`
 pub async fn send_group_message(s: &Session, grid: &str, text: &str) -> Result<Value> {
-    send_group_message_with_client_id(s, grid, text, next_client_message_id()).await
+    send_group_message_with_mentions_and_client_id(
+        s,
+        grid,
+        text,
+        &[],
+        next_client_message_id(),
+    )
+    .await
+}
+
+/// Send a group text message with structured `@mention` metadata (`POST /api/group/mention`).
+pub async fn send_group_message_with_mentions(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    mentions: &[OutgoingMention],
+) -> Result<Value> {
+    send_group_message_with_mentions_and_client_id(
+        s,
+        grid,
+        text,
+        mentions,
+        next_client_message_id(),
+    )
+    .await
 }
 
 /// Preserve the request client ID for reconciliation with a later server echo.
@@ -3608,41 +4273,36 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
-    send_group_message_with_client_id_and_effect(s, grid, text, now, None).await
+    send_group_message_with_mentions_client_id_and_effect(s, grid, text, &[], now, None).await
 }
 
-/// Send a group text message with an explicit client ID and optional [`TextEffect`].
-pub(crate) async fn send_group_message_with_client_id_and_effect(
+/// Send a group text message with optional `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_group_message_with_mentions_and_client_id(
     s: &Session,
     grid: &str,
     text: &str,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
+    send_group_message_with_mentions_client_id_and_effect(s, grid, text, mentions, now, None).await
+}
+
+/// Send a group text message with optional `@mention` metadata and [`TextEffect`] while preserving `clientId`.
+pub(crate) async fn send_group_message_with_mentions_client_id_and_effect(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    mentions: &[OutgoingMention],
     now: u64,
     text_effect: Option<&TextEffect>,
 ) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let clean_grid = grid
-        .trim_start_matches("group_")
-        .trim_start_matches('g')
-        .trim_start_matches('G');
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties_with_effect(text, text_effect);
-    let mut body = obj(&[
-        ("grid", json!(clean_grid)),
-        ("message", json!(clean_text)),
-        ("clientId", json!(now)),
-        ("imei", json!(s.imei)),
-        ("visibility", json!(0)),
-    ]);
-    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-        map.insert("textProperties".into(), json!(tp));
-    }
+    let (endpoint, body) =
+        build_group_text_payload_with_effect(grid, text, now, &s.imei, mentions, text_effect);
     let params = s.encoded_params(&body)?;
-    let url = format!(
-        "{}/api/group/sendmsg?{}",
-        s.domains.group,
-        s.common_params()
-    );
+    let url = format!("{}{}?{}", s.domains.group, endpoint, s.common_params());
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
@@ -5735,6 +6395,19 @@ pub async fn send_link_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_link_message_with_mentions_and_client_id(s, to_id, text, meta, is_group, &[], now).await
+}
+
+/// Send a rich link message with optional group `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_link_message_with_mentions_and_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    meta: &LinkMetadata,
+    is_group: bool,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -5760,10 +6433,8 @@ pub async fn send_link_message_with_client_id(
 
     let res: Result<Value> = async {
         if is_group {
-            let clean_grid = to_id
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G');
+            let clean_grid = canonical_group_id(to_id);
+            let mention_info = build_group_link_mention_info(msg_str, mentions);
             let body = obj(&[
                 ("grid", json!(clean_grid)),
                 ("msg", json!(msg_str)),
@@ -5775,7 +6446,7 @@ pub async fn send_link_message_with_client_id(
                 ("type", json!(0)),
                 ("media", json!(media_json)),
                 ("clientId", json!(now)),
-                ("mentionInfo", json!("[]")),
+                ("mentionInfo", json!(mention_info)),
                 ("language", json!("vi")),
                 ("ttl", json!(0)),
                 ("imei", json!(s.imei)),
@@ -5848,7 +6519,14 @@ pub async fn send_link_message_with_client_id(
                 format!("{msg_str}\n{}", meta.url)
             };
             if is_group {
-                send_group_message_with_client_id(s, to_id, &fallback_text, now).await
+                send_group_message_with_mentions_and_client_id(
+                    s,
+                    to_id,
+                    &fallback_text,
+                    mentions,
+                    now,
+                )
+                .await
             } else {
                 send_message_with_client_id(s, to_id, &fallback_text, now).await
             }
@@ -7401,6 +8079,20 @@ pub(crate) async fn send_quote_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    send_quote_message_with_mentions_and_client_id(s, to_id, text, quoted, is_group, &[], now)
+        .await
+}
+
+/// Send a quote reply with optional group `@mention` metadata while preserving `clientId`.
+pub(crate) async fn send_quote_message_with_mentions_and_client_id(
+    s: &Session,
+    to_id: &str,
+    text: &str,
+    quoted: &ChatMessage,
+    is_group: bool,
+    mentions: &[OutgoingMention],
+    now: u64,
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -7436,10 +8128,7 @@ pub(crate) async fn send_quote_message_with_client_id(
             anyhow::bail!("quoted message has no server id");
         }
         if is_group {
-            let clean_grid = to_id
-                .trim_start_matches("group_")
-                .trim_start_matches('g')
-                .trim_start_matches('G');
+            let clean_grid = canonical_group_id(to_id);
             let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
             let mut body = obj(&[
                 ("grid", json!(clean_grid)),
@@ -7457,6 +8146,12 @@ pub(crate) async fn send_quote_message_with_client_id(
                 ("imei", json!(s.imei)),
                 ("zsource", json!(101)),
             ]);
+            if let (Some(mi), Some(map)) = (
+                outgoing_mentions_to_wire_json(&clean_text, mentions),
+                body.as_object_mut(),
+            ) {
+                map.insert("mentionInfo".into(), json!(mi));
+            }
             if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
                 map.insert("textProperties".into(), json!(tp));
             }
@@ -7530,7 +8225,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_client_id(s, to_id, text, now).await
+                send_group_message_with_mentions_and_client_id(s, to_id, text, mentions, now).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }

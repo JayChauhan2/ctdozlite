@@ -2604,6 +2604,7 @@ impl ZaloGuiApp {
                         to_id: tid,
                         text,
                         is_group,
+                        mentions: Vec::new(),
                     });
                 }
                 self.show_toast(format!("{} Đã gửi trả lời nhanh", lucide::CHECK));
@@ -9224,6 +9225,7 @@ impl ZaloGuiApp {
                         to_id: item.thread_id,
                         text: item.text,
                         is_group: item.is_group,
+                        mentions: Vec::new(),
                     });
                 }
                 self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
@@ -10997,6 +10999,7 @@ impl ZaloGuiApp {
                             to_id: call.partner_id.clone(),
                             text: tpl,
                             is_group: false,
+                            mentions: Vec::new(),
                         });
                     }
                     self.show_toast("Đã từ chối và gửi phản hồi nhanh");
@@ -13304,6 +13307,7 @@ impl ZaloGuiApp {
                             to_id: target_id,
                             text: note_text.clone(),
                             is_group: target_is_group,
+                            mentions: Vec::new(),
                         });
                     }
                 }
@@ -13545,12 +13549,24 @@ impl ZaloGuiApp {
             );
             close_sheet = true;
         } else if action_insert_mention {
-            let tag = format!("@{} ", sheet.name);
-            if !self.input_message.contains(&format!("@{}", sheet.name)) {
+            let already_tagged = !sheet.uid.trim().is_empty()
+                && self.composer_mentions.iter().any(|m| m.uid == sheet.uid)
+                && crate::chat::has_exact_mention_tag(&self.input_message, &sheet.name);
+            if !already_tagged {
+                let tag = format!("@{} ", sheet.name);
                 if !self.input_message.is_empty() && !self.input_message.ends_with(' ') {
                     self.input_message.push(' ');
                 }
+                let char_start = self.input_message.chars().count();
                 self.input_message.push_str(&tag);
+                self.composer_prev_text = self.input_message.clone();
+                if !sheet.uid.trim().is_empty() {
+                    self.composer_mentions.push(crate::chat::ComposerMention {
+                        uid: sheet.uid.clone(),
+                        display_name: sheet.name.clone(),
+                        char_start: Some(char_start),
+                    });
+                }
             }
             self.composer_focus_pending = true;
             close_sheet = true;

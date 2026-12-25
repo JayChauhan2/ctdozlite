@@ -396,7 +396,7 @@ fn sanitize_sidebar_preview(raw: &str) -> (Option<bool>, String) {
 }
 
 /// Replaces only the active `@mention` token at or before `cursor_char` while preserving trailing text.
-pub(crate) fn replace_active_mention_in_text(
+pub fn replace_active_mention_in_text(
     text: &str,
     cursor_char: Option<usize>,
     mention_name: &str,
@@ -418,7 +418,9 @@ pub(crate) fn replace_active_mention_in_text(
     } else {
         format!("@{mention_name} ")
     };
-    let new_cursor_char = prefix.chars().count() + inserted.chars().count();
+    let new_cursor_char = prefix.chars().count()
+        + inserted.chars().count()
+        + usize::from(suffix.starts_with(' '));
     let new_text = format!("{prefix}{inserted}{suffix}");
     Some((new_text, new_cursor_char))
 }
@@ -2530,6 +2532,8 @@ impl ZaloGuiApp {
                                     (call_ic, formatted)
                                 };
                                 let unread_n = self.unread_counts.get(&t.id).copied().unwrap_or(0);
+                                let has_unread_mention =
+                                    unread_n > 0 && t.unread.has_unread_mentions();
                                 let react_n =
                                     self.reaction_unread_counts.get(&t.id).copied().unwrap_or(0);
                                 let has_draft = self.draft_threads.contains(&t.id);
@@ -2538,6 +2542,7 @@ impl ZaloGuiApp {
                                 } else {
                                     0.0
                                 };
+                                let mention_w = if has_unread_mention { 22.0 } else { 0.0 };
                                 let react_w = if react_n > 0 {
                                     if react_n >= 10 { 28.0 } else { 24.0 }
                                 } else {
@@ -2549,6 +2554,7 @@ impl ZaloGuiApp {
                                     - text_left
                                     - call_icon_w
                                     - badge_w
+                                    - mention_w
                                     - react_w
                                     - draft_w
                                     - 14.0)
@@ -2584,7 +2590,14 @@ impl ZaloGuiApp {
                                 );
                                 // Badge "nháp" sits on row 2 left of unread/reaction badges so it never collides with `t.time`.
                                 if has_draft {
-                                    let right_pills_off = badge_w + react_w + if badge_w + react_w > 0.0 { 4.0 } else { 0.0 };
+                                    let right_pills_off = badge_w
+                                        + mention_w
+                                        + react_w
+                                        + if badge_w + mention_w + react_w > 0.0 {
+                                            4.0
+                                        } else {
+                                            0.0
+                                        };
                                     let galley = ui.painter().layout_no_wrap(
                                         "nháp".to_string(),
                                         FontId::proportional(10.5),
@@ -2627,9 +2640,29 @@ impl ZaloGuiApp {
                                         Color32::WHITE,
                                     );
                                 }
-                                // Separate reaction indicator (Zalo PC style).
-                                // Message badge stays bottom-right; reaction pill sits just
-                                // left of it (or alone) so counts never mix.
+                                if has_unread_mention {
+                                    let msg_bw = if unread_n >= 10 { 22.0 } else { 18.0 };
+                                    let mw = 18.0;
+                                    let m_rect = Rect::from_min_size(
+                                        Pos2::new(
+                                            row_rect.right() - mw - 8.0 - (msg_bw + 4.0),
+                                            row_rect.top() + 31.5,
+                                        ),
+                                        Vec2::new(mw, 17.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        m_rect,
+                                        CornerRadius::same(8),
+                                        pal.danger,
+                                    );
+                                    ui.painter().text(
+                                        m_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "@",
+                                        FontId::proportional(10.5),
+                                        Color32::WHITE,
+                                    );
+                                }
                                 let react_n =
                                     self.reaction_unread_counts.get(&t.id).copied().unwrap_or(0);
                                 if react_n > 0 {
@@ -2640,7 +2673,8 @@ impl ZaloGuiApp {
                                     };
                                     let rw = if react_n >= 10 { 22.0 } else { 18.0 };
                                     let msg_bw = if unread_n >= 10 { 22.0 } else { 18.0 };
-                                    let x_off = if unread_n > 0 { msg_bw + 6.0 } else { 0.0 };
+                                    let x_off = if unread_n > 0 { msg_bw + 6.0 } else { 0.0 }
+                                        + if has_unread_mention { 22.0 } else { 0.0 };
                                     let r_rect = Rect::from_min_size(
                                         Pos2::new(
                                             row_rect.right() - rw - 8.0 - x_off,
@@ -8515,6 +8549,15 @@ impl ZaloGuiApp {
                         egui::TextEdit::load_state(ui.ctx(), composer_id)
                             .and_then(|st| st.cursor.char_range())
                             .map(|r| r.primary.index.0);
+                    let (mut active_mention_info, mut mention_candidates) =
+                        self.compute_mention_candidates(
+                            composer_cursor_char,
+                            &thread_id,
+                            &thread_name,
+                            thread_avatar.as_deref(),
+                            is_group,
+                        );
+
                     let mention_head = match composer_cursor_char {
                         Some(ci) => {
                             let b = self
@@ -8527,84 +8570,6 @@ impl ZaloGuiApp {
                         }
                         None => self.input_message.as_str(),
                     };
-                    let active_mention_info = if self.settings.suggest_mentions {
-                        extract_active_mention_query(mention_head)
-                            .map(|(pos, q)| (pos, q.to_string()))
-                    } else {
-                        None
-                    };
-                    let mut mention_candidates: Vec<MentionCandidate> = Vec::new();
-                    if let Some((_, ref query)) = active_mention_info {
-                        if &self.dismissed_mention_suggest_for != query {
-                            let q_trim = query.trim();
-                            let q_fold = crate::chat::strip_vn_for_sticker_kw(q_trim);
-
-                            if is_group {
-                                if q_trim.is_empty()
-                                    || "all".contains(&q_fold)
-                                    || "tat ca".contains(&q_fold)
-                                    || "nhom".contains(&q_fold)
-                                {
-                                    mention_candidates.push(MentionCandidate {
-                                        name: "All".to_string(),
-                                        avatar: None,
-                                        role: "Nhac ca nhom (@All)".to_string(),
-                                        is_all: true,
-                                    });
-                                }
-
-                                if let Some(members) = self.group_members_map.get(&thread_id) {
-                                    for m in members {
-                                        if m.name.trim().is_empty() {
-                                            continue;
-                                        }
-                                        if q_trim.is_empty() {
-                                            mention_candidates.push(MentionCandidate {
-                                                name: m.name.clone(),
-                                                avatar: m.avatar.clone(),
-                                                role: m.role.clone(),
-                                                is_all: false,
-                                            });
-                                        } else {
-                                            let m_fold = crate::chat::strip_vn_for_sticker_kw(&m.name);
-                                            if m.name.to_lowercase().contains(&q_trim.to_lowercase())
-                                                || m_fold.contains(&q_fold)
-                                            {
-                                                mention_candidates.push(MentionCandidate {
-                                                    name: m.name.clone(),
-                                                    avatar: m.avatar.clone(),
-                                                    role: m.role.clone(),
-                                                    is_all: false,
-                                                });
-                                            }
-                                        }
-                                    }
-                                } else if self.fetching_group_members.insert(thread_id.clone()) {
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::FetchGroupMembers {
-                                            group_id: thread_id.clone(),
-                                        });
-                                    }
-                                }
-                            } else {
-                                let p_name = thread_name.clone();
-                                if !p_name.is_empty() {
-                                    let p_fold = crate::chat::strip_vn_for_sticker_kw(&p_name);
-                                    if q_trim.is_empty()
-                                        || p_name.to_lowercase().contains(&q_trim.to_lowercase())
-                                        || p_fold.contains(&q_fold)
-                                    {
-                                        mention_candidates.push(MentionCandidate {
-                                            name: p_name,
-                                            avatar: thread_avatar.clone(),
-                                            role: "Ban be".to_string(),
-                                            is_all: false,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
 
                     let active_emoji_info = super::emoji_suggest::extract_active_emoji_query(
                         mention_head,
@@ -8642,7 +8607,17 @@ impl ZaloGuiApp {
                         || self.edit_history_open.is_some()
                         || self.pending_delete_thread.is_some()
                         || self.pending_leave_group.is_some();
-                    if !emoji_candidates.is_empty()
+                    if !mention_candidates.is_empty()
+                        && composer_focused
+                        && !chat_modal_open
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                    {
+                        if let Some((_, ref q)) = active_mention_info {
+                            self.dismissed_mention_suggest_for = Some(q.clone());
+                        }
+                        mention_candidates.clear();
+                        self.composer_focus_pending = true;
+                    } else if !emoji_candidates.is_empty()
                         && composer_focused
                         && !chat_modal_open
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
@@ -8655,9 +8630,10 @@ impl ZaloGuiApp {
                     }
 
                     let contextual_stickers = if posting_restricted
+                        || !mention_candidates.is_empty()
                         || !emoji_candidates.is_empty()
                     {
-                        if !emoji_candidates.is_empty() {
+                        if !mention_candidates.is_empty() || !emoji_candidates.is_empty() {
                             self.note_composer_text_edit();
                         }
                         Vec::new()
@@ -11934,6 +11910,84 @@ impl ZaloGuiApp {
                                 {
                                     self.schedule_modal_open = !self.schedule_modal_open;
                                 }
+                                if self.settings.suggest_mentions {
+                                    let mention_active = !mention_candidates.is_empty();
+                                    let (at_rect, at_resp) = ui.allocate_exact_size(
+                                        Vec2::new(30.0, 28.0),
+                                        Sense::click(),
+                                    );
+                                    if mention_active {
+                                        ui.painter().rect_filled(
+                                            at_rect,
+                                            CornerRadius::same(6),
+                                            pal.bg_selected,
+                                        );
+                                    } else if at_resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            at_rect,
+                                            CornerRadius::same(6),
+                                            pal.bg_hover,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        at_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "@",
+                                        FontId::proportional(15.5),
+                                        if mention_active {
+                                            pal.primary
+                                        } else if at_resp.hovered() {
+                                            pal.primary_hover
+                                        } else {
+                                            pal.text_secondary
+                                        },
+                                    );
+                                    if at_resp
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text("Nhắc tên thành viên (@mention)")
+                                        .clicked()
+                                    {
+                                        if mention_active {
+                                            if let Some((_, ref q)) = active_mention_info {
+                                                self.dismissed_mention_suggest_for =
+                                                    Some(q.clone());
+                                            }
+                                            mention_candidates.clear();
+                                        } else {
+                                            let needs_space = self
+                                                .input_message
+                                                .chars()
+                                                .next_back()
+                                                .is_some_and(|c| {
+                                                    !c.is_whitespace()
+                                                        && !matches!(
+                                                            c,
+                                                            '(' | '[' | '{' | '"' | '\'' | '<' | '`'
+                                                        )
+                                                });
+                                            if needs_space {
+                                                self.input_message.push(' ');
+                                            }
+                                            self.input_message.push('@');
+                                            self.composer_prev_text = self.input_message.clone();
+                                            let new_cursor = self.input_message.chars().count();
+                                            if let Some(mut st) =
+                                                egui::TextEdit::load_state(ui.ctx(), composer_id)
+                                            {
+                                                let cc = egui::text::CCursor::new(new_cursor);
+                                                st.cursor.set_char_range(Some(
+                                                    egui::text::CCursorRange::one(cc),
+                                                ));
+                                                st.store(ui.ctx(), composer_id);
+                                            }
+                                            composer_cursor_char = Some(new_cursor);
+                                            self.dismissed_mention_suggest_for = None;
+                                            self.composer_mention_selected = 0;
+                                            self.composer_mention_follow_selection = true;
+                                        }
+                                        self.composer_focus_pending = true;
+                                    }
+                                }
                                 if is_group {
                                     let poll_open = self.create_poll_modal.is_some();
                                     let (poll_rect, poll_resp) = ui.allocate_exact_size(
@@ -12004,6 +12058,7 @@ impl ZaloGuiApp {
                                     ui.set_max_width(row_inner_w);
 
                                     let mut send_clicked = false;
+                                    let mut mention_tab_pressed = false;
                                     let mut send_selected_sticker: Option<
                                         crate::chat::StickerItem,
                                     > = None;
@@ -12045,7 +12100,36 @@ impl ZaloGuiApp {
                                             );
                                             let hide_vi_preedit_sel =
                                                 self.ime_preedit_active && !self.ime_is_cjk;
-                                            if !emoji_candidates.is_empty()
+                                            if !mention_candidates.is_empty()
+                                                && composer_focused
+                                                && !chat_modal_open
+                                            {
+                                                let len = mention_candidates.len();
+                                                if self.composer_mention_selected >= len {
+                                                    self.composer_mention_selected = 0;
+                                                }
+                                                if ui.input_mut(|i| {
+                                                    i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)
+                                                }) {
+                                                    self.composer_mention_selected =
+                                                        (self.composer_mention_selected + len - 1)
+                                                            % len;
+                                                    self.composer_mention_follow_selection = true;
+                                                } else if ui.input_mut(|i| {
+                                                    i.consume_key(
+                                                        egui::Modifiers::NONE,
+                                                        Key::ArrowDown,
+                                                    )
+                                                }) {
+                                                    self.composer_mention_selected =
+                                                        (self.composer_mention_selected + 1) % len;
+                                                    self.composer_mention_follow_selection = true;
+                                                } else if ui.input_mut(|i| {
+                                                    i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                                }) {
+                                                    mention_tab_pressed = true;
+                                                }
+                                            } else if !emoji_candidates.is_empty()
                                                 && composer_focused
                                                 && !chat_modal_open
                                             {
@@ -12272,11 +12356,24 @@ impl ZaloGuiApp {
                                                 }
                                             }).inner;
                                             if self.input_message != self.composer_prev_text {
+                                                let post_edit_cursor =
+                                                    egui::TextEdit::load_state(
+                                                        ui.ctx(),
+                                                        composer_id,
+                                                    )
+                                                    .and_then(|st| st.cursor.char_range())
+                                                    .map(|r| r.primary.index.0);
                                                 self.composer_text_effect
                                                     .adjust_spans_for_text_edit(
                                                         &self.composer_prev_text,
                                                         &self.input_message,
                                                     );
+                                                crate::chat::adjust_composer_mentions_for_text_edit_with_cursor(
+                                                    &mut self.composer_mentions,
+                                                    &self.composer_prev_text,
+                                                    &self.input_message,
+                                                    post_edit_cursor,
+                                                );
                                                 self.composer_prev_text =
                                                     self.input_message.clone();
                                             }
@@ -12382,10 +12479,36 @@ impl ZaloGuiApp {
                                     if is_ime_busy && response.lost_focus() {
                                         response.request_focus();
                                     }
+                                    if self.input_message.is_empty()
+                                        && !self.composer_mentions.is_empty()
+                                    {
+                                        self.composer_mentions.clear();
+                                    }
                                     composer_cursor_char =
                                         egui::TextEdit::load_state(ui.ctx(), composer_id)
                                             .and_then(|st| st.cursor.char_range())
                                             .map(|r| r.primary.index.0);
+                                    let (post_mention_info, post_mention_candidates) =
+                                        self.compute_mention_candidates(
+                                            composer_cursor_char,
+                                            &thread_id,
+                                            &thread_name,
+                                            thread_avatar.as_deref(),
+                                            is_group,
+                                        );
+                                    active_mention_info = post_mention_info;
+                                    mention_candidates = post_mention_candidates;
+                                    let mention_query_now = active_mention_info
+                                        .as_ref()
+                                        .map(|(_, q)| q.clone())
+                                        .unwrap_or_default();
+                                    if self.composer_mention_last_query != mention_query_now {
+                                        self.composer_mention_last_query = mention_query_now;
+                                        self.composer_mention_selected = 0;
+                                        if !mention_candidates.is_empty() {
+                                            self.composer_mention_follow_selection = true;
+                                        }
+                                    }
                                     let mut emoji_query_now = String::new();
                                     {
                                         let post_edit_head = match composer_cursor_char {
@@ -12417,6 +12540,8 @@ impl ZaloGuiApp {
                                                 self.dismissed_emoji_suggest_for.clear();
                                                 emoji_candidates.clear();
                                             }
+                                        } else {
+                                            emoji_candidates.clear();
                                         }
                                     }
                                     if self.composer_emoji_last_query != emoji_query_now {
@@ -12427,6 +12552,9 @@ impl ZaloGuiApp {
                                     }
                                     let enter_shift = ui.input(|i| i.modifiers.shift);
                                     if insert_newline_via_enter
+                                        && (mention_candidates.is_empty()
+                                            || enter_shift
+                                            || chat_modal_open)
                                         && (emoji_candidates.is_empty()
                                             || enter_shift
                                             || chat_modal_open)
@@ -12469,7 +12597,8 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                         self.composer_focus_pending = false;
                                     }
-                                    if !emoji_candidates.is_empty()
+                                    if (!mention_candidates.is_empty()
+                                        || !emoji_candidates.is_empty())
                                         && response.has_focus()
                                         && !chat_modal_open
                                     {
@@ -12507,7 +12636,10 @@ impl ZaloGuiApp {
 
                                     let mut chosen_mention = None;
                                     let mut chosen_emoji: Option<String> = None;
-                                    if !mention_candidates.is_empty() && response.has_focus() {
+                                    if !mention_candidates.is_empty()
+                                        && !chat_modal_open
+                                        && (response.has_focus() || response.lost_focus())
+                                    {
                                         let len = mention_candidates.len();
                                         if self.composer_mention_selected >= len {
                                             self.composer_mention_selected = 0;
@@ -12515,22 +12647,30 @@ impl ZaloGuiApp {
                                         if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + len - 1) % len;
+                                            self.composer_mention_follow_selection = true;
                                         } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + 1) % len;
+                                            self.composer_mention_follow_selection = true;
                                         } else if ui.input(|i| i.key_pressed(Key::Escape)) {
                                             if let Some((_, ref q)) = active_mention_info {
-                                                self.dismissed_mention_suggest_for = q.clone();
+                                                self.dismissed_mention_suggest_for =
+                                                    Some(q.clone());
                                             }
-                                        } else if ui.input(|i| i.key_pressed(Key::Tab))
-                                            || (send_via_enter
-                                                && !is_ime_busy
-                                                && (response.has_focus() || response.lost_focus()))
+                                            mention_candidates.clear();
+                                        } else if mention_tab_pressed
+                                            || ui.input_mut(|i| {
+                                                i.consume_key(egui::Modifiers::NONE, Key::Tab)
+                                            })
+                                            || ((send_via_enter || insert_newline_via_enter)
+                                                && !enter_shift
+                                                && !is_ime_busy)
                                         {
                                             if let Some(cand) =
                                                 mention_candidates.get(self.composer_mention_selected)
                                             {
-                                                chosen_mention = Some(cand.name.clone());
+                                                chosen_mention =
+                                                    Some((cand.uid.clone(), cand.name.clone()));
                                             }
                                         }
                                     } else if !emoji_candidates.is_empty()
@@ -12585,7 +12725,7 @@ impl ZaloGuiApp {
                                         self.composer_sticker_selected = None;
                                     }
 
-                                    if let Some(ref m_name) = chosen_mention {
+                                    if let Some((ref m_uid, ref m_name)) = chosen_mention {
                                         if let Some((new_text, new_cursor_char)) =
                                             replace_active_mention_in_text(
                                                 &self.input_message,
@@ -12593,7 +12733,41 @@ impl ZaloGuiApp {
                                                 m_name,
                                             )
                                         {
+                                            let prev_before = self.input_message.clone();
                                             self.input_message = new_text;
+                                            self.composer_text_effect
+                                                .adjust_spans_for_text_edit(
+                                                    &prev_before,
+                                                    &self.input_message,
+                                                );
+                                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                                &mut self.composer_mentions,
+                                                &prev_before,
+                                                &self.input_message,
+                                            );
+                                            self.composer_prev_text = self.input_message.clone();
+                                            let char_start = new_cursor_char
+                                                .saturating_sub(m_name.chars().count() + 2);
+                                            if !m_uid.trim().is_empty() {
+                                                self.composer_mentions.push(
+                                                    crate::chat::ComposerMention {
+                                                        uid: m_uid.clone(),
+                                                        display_name: m_name.clone(),
+                                                        char_start: Some(char_start),
+                                                    },
+                                                );
+                                                self.dismissed_mention_suggest_for = None;
+                                            } else {
+                                                let head_after = self
+                                                    .input_message
+                                                    .char_indices()
+                                                    .nth(new_cursor_char)
+                                                    .map(|(b, _)| &self.input_message[..b])
+                                                    .unwrap_or(self.input_message.as_str());
+                                                self.dismissed_mention_suggest_for =
+                                                    extract_active_mention_query(head_after)
+                                                        .map(|(_, q)| q.to_string());
+                                            }
                                             if let Some(mut st) =
                                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
                                             {
@@ -12603,8 +12777,8 @@ impl ZaloGuiApp {
                                                 ));
                                                 st.store(ui.ctx(), composer_id);
                                             }
+                                            mention_candidates.clear();
                                             self.composer_mention_selected = 0;
-                                            self.dismissed_mention_suggest_for.clear();
                                             response.request_focus();
                                         }
                                     } else if let Some(ref glyph) = chosen_emoji {
@@ -12657,6 +12831,8 @@ impl ZaloGuiApp {
 
                                     if let Some(chosen) = send_selected_sticker {
                                         self.input_message.clear();
+                                        self.composer_prev_text.clear();
+                                        self.composer_mentions.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
@@ -12679,6 +12855,8 @@ impl ZaloGuiApp {
                                             .collect();
                                         let cap = self.input_message.trim().to_string();
                                         self.input_message.clear();
+                                        self.composer_prev_text.clear();
+                                        self.composer_mentions.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
@@ -12693,7 +12871,25 @@ impl ZaloGuiApp {
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
                                         let text = self.input_message.trim().to_string();
+                                        let pending_mentions =
+                                            std::mem::take(&mut self.composer_mentions);
+                                        let active_effect = (self.editing_message.is_none()
+                                            && self.replying_to.is_none()
+                                            && self.composer_text_effect.has_visual_style())
+                                        .then_some(&self.composer_text_effect);
+                                        let resolved_mentions = if is_group {
+                                            let members = self.collect_mention_members(&thread_id);
+                                            crate::chat::resolve_outgoing_mentions_for_raw_text_with_effect(
+                                                &text,
+                                                active_effect,
+                                                &pending_mentions,
+                                                &members,
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
                                         self.input_message.clear();
+                                        self.composer_prev_text.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
                                         response.request_focus();
@@ -12733,6 +12929,7 @@ impl ZaloGuiApp {
                                                         to_id: thread_id.clone(),
                                                         text,
                                                         is_group,
+                                                        mentions: resolved_mentions,
                                                     });
                                                 }
                                             } else if let Some(quoted) = quoted {
@@ -12746,6 +12943,7 @@ impl ZaloGuiApp {
                                                     text,
                                                     quoted,
                                                     is_group,
+                                                    mentions: resolved_mentions,
                                                 });
                                             } else {
                                                 self.sync_draft_maps_for_send(
@@ -12761,12 +12959,14 @@ impl ZaloGuiApp {
                                                         text_effect: self
                                                             .composer_text_effect
                                                             .clone(),
+                                                        mentions: resolved_mentions,
                                                     });
                                                 } else {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
                                                         to_id: thread_id.clone(),
                                                         text,
                                                         is_group,
+                                                        mentions: resolved_mentions,
                                                     });
                                                 }
                                                 self.composer_text_effect.spans.clear();
@@ -12835,7 +13035,7 @@ impl ZaloGuiApp {
                             );
                         }
                     }
-                    if let Some(mention_name) = click_chosen_mention {
+                    if let Some((mention_uid, mention_name)) = click_chosen_mention {
                         if let Some((new_text, new_cursor_char)) =
                             replace_active_mention_in_text(
                                 &self.input_message,
@@ -12843,7 +13043,39 @@ impl ZaloGuiApp {
                                 &mention_name,
                             )
                         {
+                            let prev_before = self.input_message.clone();
                             self.input_message = new_text;
+                            self.composer_text_effect
+                                .adjust_spans_for_text_edit(
+                                    &prev_before,
+                                    &self.input_message,
+                                );
+                            crate::chat::adjust_composer_mentions_for_text_edit(
+                                &mut self.composer_mentions,
+                                &prev_before,
+                                &self.input_message,
+                            );
+                            self.composer_prev_text = self.input_message.clone();
+                            let char_start = new_cursor_char
+                                .saturating_sub(mention_name.chars().count() + 2);
+                            if !mention_uid.trim().is_empty() {
+                                self.composer_mentions.push(crate::chat::ComposerMention {
+                                    uid: mention_uid,
+                                    display_name: mention_name,
+                                    char_start: Some(char_start),
+                                });
+                                self.dismissed_mention_suggest_for = None;
+                            } else {
+                                let head_after = self
+                                    .input_message
+                                    .char_indices()
+                                    .nth(new_cursor_char)
+                                    .map(|(b, _)| &self.input_message[..b])
+                                    .unwrap_or(self.input_message.as_str());
+                                self.dismissed_mention_suggest_for =
+                                    extract_active_mention_query(head_after)
+                                        .map(|(_, q)| q.to_string());
+                            }
                             if let Some(mut st) =
                                 egui::TextEdit::load_state(ui.ctx(), composer_id)
                             {
@@ -12854,7 +13086,6 @@ impl ZaloGuiApp {
                                 st.store(ui.ctx(), composer_id);
                             }
                             self.composer_mention_selected = 0;
-                            self.dismissed_mention_suggest_for.clear();
                             self.composer_focus_pending = true;
                         }
                     } else if let Some(glyph) = click_chosen_emoji {
@@ -13861,13 +14092,15 @@ fn render_quote_target(
 
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {
+    pub uid: String,
     pub name: String,
     pub avatar: Option<String>,
     pub role: String,
     pub is_all: bool,
 }
 
-pub(crate) fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> {
+/// Extract an active `@query` mention token ending at the composer cursor, if any.
+pub fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> {
     let at_idx = text.rfind('@')?;
     if at_idx > 0 {
         let prev_char = text[..at_idx].chars().next_back()?;
@@ -13881,10 +14114,294 @@ pub(crate) fn extract_active_mention_query(text: &str) -> Option<(usize, &str)> 
     if after.contains('\n') || after.contains('\r') || after.contains(';') {
         return None;
     }
-    if after.split_whitespace().count() > 3 {
+    if after.split_whitespace().count() > 5 {
         return None;
     }
     Some((at_idx, after))
+}
+
+fn count_mention_tag_occurrences(head: &str, name: &str) -> usize {
+    let tag = format!("@{name}");
+    if tag.len() < 2 {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut from = 0usize;
+    while let Some(rel) = head[from..].find(&tag) {
+        let start = from + rel;
+        let end = start + tag.len();
+        let start_ok = start == 0
+            || head[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| {
+                    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '<' | '`')
+                });
+        let end_ok = end >= head.len()
+            || head[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_alphanumeric() && c != '_');
+        if start_ok && end_ok {
+            count += 1;
+            from = end;
+        } else {
+            from = start + 1;
+        }
+    }
+    count
+}
+
+/// Returns `true` when the active `@...` token at `at_idx` is already a committed
+/// composer mention followed by whitespace (so picking `@Lan Anh ` or `@All `
+/// immediately closes the picker instead of re-opening it on the next frame).
+pub fn is_active_mention_already_committed(
+    head: &str,
+    at_idx: usize,
+    committed: &[crate::chat::ComposerMention],
+) -> bool {
+    if committed.is_empty() || at_idx >= head.len() {
+        return false;
+    }
+    let after = &head[at_idx + 1..];
+    for entry in committed {
+        let name = entry.display_name.trim().trim_start_matches('@').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let Some(rest) = after.strip_prefix(name) else {
+            continue;
+        };
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let committed_count = committed
+            .iter()
+            .filter(|e| e.display_name.trim().trim_start_matches('@').trim() == name)
+            .count();
+        let occurrences = count_mention_tag_occurrences(head, name);
+        if occurrences <= committed_count {
+            return true;
+        }
+    }
+    false
+}
+
+fn mention_match_rank(name: &str, q_trim_lower: &str, q_fold: &str) -> Option<u8> {
+    if q_trim_lower.is_empty() {
+        return Some(0);
+    }
+    let name_lower = name.to_lowercase();
+    let name_fold = crate::chat::strip_vn_for_sticker_kw(name);
+    if name_lower.starts_with(q_trim_lower) || name_fold.starts_with(q_fold) {
+        return Some(0);
+    }
+    if name_fold
+        .split_whitespace()
+        .any(|word| word.starts_with(q_fold))
+    {
+        return Some(1);
+    }
+    if name_lower.contains(q_trim_lower) || name_fold.contains(q_fold) {
+        return Some(2);
+    }
+    None
+}
+
+impl ZaloGuiApp {
+    /// Merge group members from `group_members_map`, `thread.presentation.members`, and recent
+    /// message senders (enriched with DM friend names/avatars) so `@mention` works immediately
+    /// even before `FetchGroupMembers` finishes and resolves manually typed mentions at send time.
+    pub(super) fn collect_mention_members(
+        &self,
+        thread_id: &str,
+    ) -> Vec<crate::chat::SidebarMember> {
+        let mut dm_by_uid: HashMap<&str, (&str, Option<&str>)> = HashMap::new();
+        let mut dm_uid_by_name: HashMap<String, (&str, Option<&str>)> = HashMap::new();
+        for th in self.threads.iter().filter(|t| !t.is_group) {
+            let tid = th.id.trim();
+            let tname = th.name.trim();
+            let tava = th.avatar.as_deref().filter(|a| !a.is_empty());
+            if !tid.is_empty() && !tname.is_empty() {
+                dm_by_uid.insert(tid, (tname, tava));
+                dm_uid_by_name.insert(tname.to_lowercase(), (tid, tava));
+            }
+        }
+
+        let mut out: Vec<crate::chat::SidebarMember> = Vec::new();
+        let mut seen_uids: HashSet<String> = HashSet::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+
+        let mut push_member = |mut m: crate::chat::SidebarMember| {
+            m.id = m.id.trim().to_string();
+            m.name = m.name.trim().to_string();
+            if let Some(&(dm_name, dm_ava)) = dm_by_uid.get(m.id.as_str()) {
+                if !is_displayable_sender_name(&m.name) || m.name == "Thành viên" {
+                    m.name = dm_name.to_string();
+                }
+                if m.avatar.as_deref().is_none_or(str::is_empty) {
+                    m.avatar = dm_ava.map(str::to_string);
+                }
+            } else if m.id.is_empty() && !m.name.is_empty() {
+                if let Some(&(dm_uid, dm_ava)) = dm_uid_by_name.get(&m.name.to_lowercase()) {
+                    m.id = dm_uid.to_string();
+                    if m.avatar.as_deref().is_none_or(str::is_empty) {
+                        m.avatar = dm_ava.map(str::to_string);
+                    }
+                }
+            }
+            if m.name.is_empty() || m.name == "Thành viên" || !is_displayable_sender_name(&m.name) {
+                return;
+            }
+            if !m.id.is_empty() {
+                if !seen_uids.insert(m.id.clone()) {
+                    return;
+                }
+                seen_names.insert(m.name.to_lowercase());
+            } else if !seen_names.insert(m.name.to_lowercase()) {
+                return;
+            }
+            out.push(m);
+        };
+
+        if let Some(members) = self.group_members_map.get(thread_id) {
+            for m in members {
+                push_member(m.clone());
+            }
+        }
+        if let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) {
+            for m in &thread.presentation.members {
+                push_member(m.clone());
+            }
+            for msg in thread.messages.iter().rev().take(120) {
+                if msg.is_outgoing
+                    || msg.kind == crate::message_model::MessageKind::System
+                    || msg.kind == crate::message_model::MessageKind::Action
+                {
+                    continue;
+                }
+                let uid = crate::chat::sidebar_sender_id(msg).unwrap_or_default();
+                let sender_name = msg.sender.trim();
+                if sender_name == "Tôi" || sender_name == "Hệ thống" {
+                    continue;
+                }
+                push_member(crate::chat::SidebarMember {
+                    id: uid,
+                    name: sender_name.to_string(),
+                    avatar: None,
+                    role: String::new(),
+                });
+            }
+        }
+        out
+    }
+
+    pub(super) fn compute_mention_candidates(
+        &mut self,
+        cursor_char: Option<usize>,
+        thread_id: &str,
+        thread_name: &str,
+        thread_avatar: Option<&str>,
+        is_group: bool,
+    ) -> (Option<(usize, String)>, Vec<MentionCandidate>) {
+        if !self.settings.suggest_mentions {
+            self.dismissed_mention_suggest_for = None;
+            return (None, Vec::new());
+        }
+        let cursor_byte = match cursor_char {
+            Some(ci) => self
+                .input_message
+                .char_indices()
+                .nth(ci)
+                .map(|(idx, _)| idx)
+                .unwrap_or(self.input_message.len()),
+            None => self.input_message.len(),
+        };
+        let head = &self.input_message[..cursor_byte];
+        let Some((at_pos, query_str)) = extract_active_mention_query(head) else {
+            self.dismissed_mention_suggest_for = None;
+            return (None, Vec::new());
+        };
+        if is_active_mention_already_committed(head, at_pos, &self.composer_mentions) {
+            self.dismissed_mention_suggest_for = None;
+            return (None, Vec::new());
+        }
+        let query = query_str.to_string();
+        if self.dismissed_mention_suggest_for.as_deref() == Some(query.as_str()) {
+            return (Some((at_pos, query)), Vec::new());
+        }
+        self.dismissed_mention_suggest_for = None;
+
+        let q_trim = query.trim();
+        let q_trim_lower = q_trim.to_lowercase();
+        let q_fold = crate::chat::strip_vn_for_sticker_kw(q_trim);
+        let mut candidates: Vec<MentionCandidate> = Vec::new();
+
+        if is_group {
+            if !self.group_members_map.contains_key(thread_id)
+                && self.fetching_group_members.insert(thread_id.to_string())
+            {
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::FetchGroupMembers {
+                        group_id: thread_id.to_string(),
+                    });
+                }
+            }
+
+            let finished_all =
+                query.ends_with(char::is_whitespace) && q_trim.eq_ignore_ascii_case("all");
+            if !finished_all
+                && (q_trim.is_empty()
+                    || "all".contains(&q_fold)
+                    || "tat ca".contains(&q_fold)
+                    || "nhom".contains(&q_fold)
+                    || "moi nguoi".contains(&q_fold))
+            {
+                candidates.push(MentionCandidate {
+                    uid: crate::chat::MENTION_ALL_UID.to_string(),
+                    name: "All".to_string(),
+                    avatar: None,
+                    role: "Nhắc cả nhóm (@All)".to_string(),
+                    is_all: true,
+                });
+            }
+
+            let members = self.collect_mention_members(thread_id);
+            let mut ranked: Vec<(u8, usize, MentionCandidate)> = Vec::new();
+            for (idx, m) in members.into_iter().enumerate() {
+                if !self.user_uin.is_empty() && m.id == self.user_uin {
+                    continue;
+                }
+                if let Some(rank) = mention_match_rank(&m.name, &q_trim_lower, &q_fold) {
+                    ranked.push((
+                        rank,
+                        idx,
+                        MentionCandidate {
+                            uid: m.id,
+                            name: m.name,
+                            avatar: m.avatar,
+                            role: m.role,
+                            is_all: false,
+                        },
+                    ));
+                }
+            }
+            ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+            candidates.extend(ranked.into_iter().map(|(_, _, c)| c));
+        } else if !thread_name.is_empty() {
+            if mention_match_rank(thread_name, &q_trim_lower, &q_fold).is_some() {
+                candidates.push(MentionCandidate {
+                    uid: thread_id.to_string(),
+                    name: thread_name.to_string(),
+                    avatar: thread_avatar.map(str::to_string),
+                    role: "Bạn bè".to_string(),
+                    is_all: false,
+                });
+            }
+        }
+
+        (Some((at_pos, query)), candidates)
+    }
 }
 
 /// Render the collapsed "Tin nhắn từ người lạ" sidebar row matching Zalo PC/Web.
@@ -14249,7 +14766,7 @@ impl ZaloGuiApp {
         candidates: &[MentionCandidate],
         selected_idx: usize,
         pal: &ThemePalette,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         if candidates.is_empty() {
             return None;
         }
@@ -14297,10 +14814,13 @@ impl ZaloGuiApp {
 
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("👥  NHẮC ĐẾN THÀNH VIÊN (@mention)")
-                                    .size(11.0)
-                                    .color(pal.primary)
-                                    .strong(),
+                                RichText::new(format!(
+                                    "👥  NHẮC ĐẾN THÀNH VIÊN ({})",
+                                    candidates.len()
+                                ))
+                                .size(11.0)
+                                .color(pal.primary)
+                                .strong(),
                             );
                         });
                         ui.add_space(4.0);
@@ -14319,6 +14839,10 @@ impl ZaloGuiApp {
                                         Vec2::new(ui.available_width(), item_h),
                                         Sense::click(),
                                     );
+                                    if is_sel && self.composer_mention_follow_selection {
+                                        ui.scroll_to_rect(row_rect, None);
+                                        self.composer_mention_follow_selection = false;
+                                    }
 
                                     if is_sel || row_resp.hovered() {
                                         ui.painter().rect_filled(
@@ -14398,7 +14922,7 @@ impl ZaloGuiApp {
 
                                     if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                                     {
-                                        chosen = Some(cand.name.clone());
+                                        chosen = Some((cand.uid.clone(), cand.name.clone()));
                                     }
                                 }
                             });

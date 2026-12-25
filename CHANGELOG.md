@@ -5,9 +5,29 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
-### Sửa lỗi
+## [0.2.1-beta] - 2026-12-26
 
-- **Huy hiệu số tin chưa đọc trên icon khay hệ thống (Windows):** Khi ứng dụng thu xuống khay, icon hiện số tin chưa đọc màu đỏ và tooltip ghi số tin; đọc hết thì trở về icon thường (`#370`).
+> **Bản thử nghiệm `v0.2.1-beta`:** Tổng hợp các bản vá tối ưu hiệu năng CPU/khay hệ thống Windows, loại hội thoại tắt thông báo khỏi badge tổng, chụp màn hình toàn cục `Ctrl+Alt+S`, `@mention`/`@All`, bình chọn nhóm lưu SQLite, thông báo sự kiện nhóm và xem phóng to ảnh chờ gửi.
+
+### Tính năng mới
+
+- **Chụp màn hình toàn cục `Ctrl+Alt+S` kèm overlay chú thích (`#361`, [PR #362](https://github.com/ctdoteam1110/ctdozlite/pull/362)):** Chụp vùng màn hình đa DPI (vẽ mũi tên, chữ, undo/redo) qua tiến trình helper chạy nền, dán/đính kèm thẳng vào khung soạn thảo.
+- **Lưu bình chọn nhóm (`group.poll`) vào SQLite & nâng cấp giao diện bình chọn ([PR #376](https://github.com/ctdoteam1110/ctdozlite/pull/376)):** Giữ trọn metadata bình chọn trong `raw_json` khi đồng bộ/khởi động lại, hỗ trợ tạo mới, thêm lựa chọn và khóa bình chọn ngay trong nhóm.
+- **Thông báo sự kiện thành viên & quản trị nhóm ([PR #378](https://github.com/ctdoteam1110/ctdozlite/pull/378)):** Hiển thị 9 loại thông báo hệ thống (vào/rời/xóa/chặn thành viên, bổ nhiệm/gỡ phó nhóm, đổi tên/ảnh/link nhóm) và đồng bộ trực tiếp danh sách thành viên/ghim nhóm.
+- **Huy hiệu số tin chưa đọc trên icon khay hệ thống Windows (`#370`, [PR #371](https://github.com/ctdoteam1110/ctdozlite/pull/371)):** Khi thu xuống khay, icon hiện số tin chưa đọc (`1..99+`) kèm tooltip; tự trở về icon thường khi đã đọc hết.
+- **Xem phóng to ảnh chờ gửi & nút `×` gỡ riêng từng tệp ([PR #367](https://github.com/ctdoteam1110/ctdozlite/pull/367)):** Bấm thumbnail ảnh trong hàng chờ để phóng to (có LRU cache, nhấn `Esc` không xóa hàng chờ), bấm `×` để gỡ từng tệp.
+- **Thêm nhà cung cấp AI `atlascloud` vào `VENDOR_REGISTRY` ([PR #372](https://github.com/ctdoteam1110/ctdozlite/pull/372)).**
+
+### Sửa lỗi & Hiệu năng
+
+- **Giảm CPU khi chờ xuống ~0,4%, ẩn hoàn toàn cửa sổ khi thu xuống khay Windows & khôi phục font emoji (`#379`, `#380`, `#381`, `#382`, [PR #383](https://github.com/ctdoteam1110/ctdozlite/pull/383)):** Giữ cờ `WS_EX_WINDOWEDGE` chấm dứt vòng lặp repaint 60fps trên Windows, giảm nhịp khung hình cảnh lễ hội (tự đóng băng sau 30s nhàn rỗi), dùng `DWMWA_CLOAK` khi ẩn xuống khay và luôn nạp font `noto_emoji` để khử lệch khoảng cách emoji.
+- **Loại hội thoại đã tắt thông báo (mute) khỏi toàn bộ badge chưa đọc tổng ([PR #375](https://github.com/ctdoteam1110/ctdozlite/pull/375)):** Taskbar, icon khay hệ thống, Dock, thanh điều hướng, tiêu đề cửa sổ và tab thư mục không còn cộng dồn tin thường từ nhóm/chat đã mute (vẫn giữ số `@mention`/`@All` và tự đếm lại khi hết hẹn giờ mute).
+- **Sửa bộ chọn `@mention`/`@All`, giao thức gửi tag, lưu tag vào bản nháp SQLite và báo nhắc tên trong nhóm mute ([PR #365](https://github.com/ctdoteam1110/ctdozlite/pull/365)).**
+- **Không bật nhầm cửa sổ cuộc gọi đến khi gọi từ điện thoại (`#366`, [PR #368](https://github.com/ctdoteam1110/ctdozlite/pull/368)), cập nhật tự động `.deb`/`.rpm` trên Linux ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)) và cho phép tải/xem trước từ CDN `dlfl.vn`/`dlfl.me`/`dlmd.me` (`#363`, [PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364)).**
+
+### Cảm ơn đóng góp
+
+Cảm ơn [@michaelphung-03](https://github.com/michaelphung-03) ([PR #365](https://github.com/ctdoteam1110/ctdozlite/pull/365), [PR #367](https://github.com/ctdoteam1110/ctdozlite/pull/367), [PR #375](https://github.com/ctdoteam1110/ctdozlite/pull/375), [PR #376](https://github.com/ctdoteam1110/ctdozlite/pull/376), [PR #378](https://github.com/ctdoteam1110/ctdozlite/pull/378)), [@khanh-clumsy](https://github.com/khanh-clumsy) ([PR #362](https://github.com/ctdoteam1110/ctdozlite/pull/362), [PR #364](https://github.com/ctdoteam1110/ctdozlite/pull/364)), [@teexiii](https://github.com/teexiii) ([PR #371](https://github.com/ctdoteam1110/ctdozlite/pull/371)), [@hotamago](https://github.com/hotamago) ([PR #369](https://github.com/ctdoteam1110/ctdozlite/pull/369)), [@binyangzhu000-sudo](https://github.com/binyangzhu000-sudo) ([PR #372](https://github.com/ctdoteam1110/ctdozlite/pull/372)) và [@nbzezo](https://github.com/nbzezo).
 
 ## [0.2.1] - 2026-12-24
 

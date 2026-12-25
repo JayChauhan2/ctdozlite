@@ -12279,8 +12279,11 @@ impl ZaloGuiApp {
             }
         }
         #[cfg(target_os = "linux")]
-        if let Some(tray) = self.tray.as_mut() {
-            tray.set_unread(self.global_unread_count());
+        {
+            let total_unread = self.global_unread_count();
+            if let Some(tray) = self.tray.as_mut() {
+                tray.set_unread(total_unread);
+            }
         }
         #[cfg(target_os = "macos")]
         crate::os_notify::set_macos_dock_badge(

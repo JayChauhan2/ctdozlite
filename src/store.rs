@@ -5222,7 +5222,6 @@ impl From<&ChatMessage> for StoredMessage {
                         MessageKind::Contact => "chat.contact",
                         MessageKind::Gif => "chat.gif",
                         MessageKind::Recall => "chat.undo",
-                        MessageKind::System => "chat.system",
                         MessageKind::Delete => "chat.delete",
                         _ => "chat.text",
                     }.to_string()

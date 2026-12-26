@@ -44,9 +44,12 @@ pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
-    extract_active_mention_query, is_active_mention_already_committed, render_chat_stream_frame,
+    compute_chat_folder_entry_layout, extract_active_mention_query,
+    insert_newline_replacing_selection, is_active_mention_already_committed,
+    is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
+    message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
-    ChatStreamFrameOpts,
+    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit,
 };
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
@@ -63,7 +66,8 @@ use theme::*;
 pub use crate::media::run_bounded_pipe_command;
 pub use modals::{
     call_bottom_panel_height, clamp_progress_fraction, compute_call_incoming_columns,
-    compute_call_top_bar_layout, image_viewer_fetch_exhausted, image_viewer_wheel_zoom,
+    compute_call_top_bar_layout, image_viewer_display_size, image_viewer_fetch_exhausted,
+    image_viewer_fit_base_size, image_viewer_wheel_zoom, parse_saved_due_edit,
     toast_has_leading_icon, IMAGE_VIEWER_WHEEL_ZOOM_STEP,
 };
 pub use i18n::UiLang;
@@ -3038,6 +3042,15 @@ struct QuoteJump {
 }
 
 impl QuoteJump {
+    pub(super) fn new(thread_id: String, reference: String, duration: Duration) -> Self {
+        Self {
+            thread_id,
+            reference,
+            highlight_until: std::time::Instant::now() + duration,
+            scroll_pending: true,
+        }
+    }
+
     fn target_index(&self, thread_id: &str, messages: &[ChatMessage]) -> Option<usize> {
         if self.thread_id != thread_id || std::time::Instant::now() >= self.highlight_until {
             return None;
@@ -3282,8 +3295,8 @@ impl IncomingPopupState {
     }
 }
 
-/// Message search hits for the sidebar: (thread_idx, msg_id, sender, text, is_outgoing).
-pub(crate) type MsgHits = Vec<(usize, String, String, String, bool)>;
+/// Message search hits for the sidebar.
+pub(crate) type MsgHits = Vec<SidebarSearchHit>;
 
 /// Active passcode management workflow inside the Settings -> Security panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -4098,6 +4111,126 @@ pub fn draft_still_matches_sent(
 ) -> bool {
     draft_text.unwrap_or("") == sent_text
         && reply_ref.unwrap_or("") == sent_reply_ref.unwrap_or("")
+}
+
+/// Removes the targeted due reminder from `pending` only when the message is loaded and
+/// reachable (`has_msg == true`). When `has_msg == false`, keeps the item so the user can
+/// load older history and retry (#394).
+pub fn apply_reminder_jump_outcome(
+    pending: &mut Vec<crate::store::ReminderItem>,
+    thread_id: &str,
+    msg_id: &str,
+    has_msg: bool,
+) -> bool {
+    if !has_msg {
+        return false;
+    }
+    pending.retain(|r| !(r.thread_id == thread_id && r.msg_id == msg_id));
+    true
+}
+
+/// What saving the composer in edit mode does with the message being edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditSaveAction {
+    /// Text is empty or still matches the original: leave edit mode, send and recall nothing.
+    Unchanged,
+    /// Recall the original and send the new text (`WorkerCmd::EditMessageCommit`).
+    Commit,
+    /// The edit was opened in another thread: send the text as a new message.
+    SendNew,
+}
+
+/// Decides how a Save/Enter in edit mode is handled; `text` is the composer text.
+pub fn edit_save_action(
+    edit_thread_id: &str,
+    old_text: &str,
+    thread_id: &str,
+    text: &str,
+) -> EditSaveAction {
+    let text = text.trim();
+    if text.is_empty() {
+        EditSaveAction::Unchanged
+    } else if edit_thread_id != thread_id {
+        EditSaveAction::SendNew
+    } else if text == old_text.trim() {
+        EditSaveAction::Unchanged
+    } else {
+        EditSaveAction::Commit
+    }
+}
+
+/// Header label for one entry in the edit-history modal (`Bản N · HH:MM`).
+pub fn edit_history_entry_label(index: usize, edited_at: i64) -> String {
+    let when = crate::clock::message_time(crate::clock::normalize_ts_ms(edited_at));
+    format!("Bản {} · {}", index + 1, when)
+}
+
+/// Timezone-explicit variant of [`edit_history_entry_label`] for deterministic tests.
+pub fn edit_history_entry_label_in<T: chrono::TimeZone>(
+    index: usize,
+    edited_at: i64,
+    timezone: &T,
+) -> String
+where
+    T::Offset: std::fmt::Display,
+{
+    let when =
+        crate::clock::message_time_in(crate::clock::normalize_ts_ms(edited_at), timezone);
+    format!("Bản {} · {}", index + 1, when)
+}
+
+/// Migrate cached edit-history entries when an edit replaces `old_msg_id` with `new_msg_id`,
+/// appending the replaced text under the active message id.
+pub fn record_edit_history_cache_entry(
+    cache: &mut HashMap<String, Vec<crate::store::MessageEditRecord>>,
+    old_msg_id: &str,
+    new_msg_id: &str,
+    thread_id: &str,
+    old_text: &str,
+    edited_at: i64,
+) {
+    let target_id = if !new_msg_id.is_empty() {
+        new_msg_id
+    } else {
+        old_msg_id
+    };
+    if target_id.is_empty() {
+        return;
+    }
+    let mut entries = if !old_msg_id.is_empty() && old_msg_id != target_id {
+        cache.remove(old_msg_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if let Some(existing) = cache.remove(target_id) {
+        entries.extend(existing);
+    }
+    for entry in &mut entries {
+        entry.msg_id = target_id.to_string();
+    }
+    let mut ts_ms = crate::clock::normalize_ts_ms(edited_at);
+    let already_exact = entries.iter().any(|e| {
+        e.old_text == old_text && crate::clock::normalize_ts_ms(e.edited_at) == ts_ms
+    });
+    if !already_exact {
+        if let Some(prev_max) = entries
+            .iter()
+            .map(|e| crate::clock::normalize_ts_ms(e.edited_at))
+            .max()
+        {
+            if ts_ms > 0 && ts_ms <= prev_max {
+                ts_ms = prev_max.saturating_add(1);
+            }
+        }
+        entries.push(crate::store::MessageEditRecord {
+            msg_id: target_id.to_string(),
+            thread_id: thread_id.to_string(),
+            old_text: old_text.to_string(),
+            edited_at: ts_ms,
+        });
+    }
+    entries.sort_by_key(|e| crate::clock::normalize_ts_ms(e.edited_at));
+    cache.insert(target_id.to_string(), entries);
 }
 
 /// True when a quote can no longer show the text it had when the reply was saved.
@@ -6489,19 +6622,22 @@ impl ZaloGuiApp {
             .iter()
             .any(|m| crate::message_navigation::message_matches_reference(m, &reference));
         self.switch_thread_with_draft(idx);
-        self.reminder_due_pending
-            .retain(|r| !(r.thread_id == thread_id && r.msg_id == msg_id));
-        if has_msg {
+        if apply_reminder_jump_outcome(&mut self.reminder_due_pending, thread_id, msg_id, has_msg) {
+            let db = crate::store::db_path_for_account(&self.user_uin);
+            if let Ok(mut st) = crate::store::MessageStore::open(&db) {
+                let _ = st.complete_due_reminder_target(thread_id, msg_id);
+            }
+            self.refresh_draft_reminder_cache();
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();
-            self.quote_jump = Some(QuoteJump {
-                thread_id: thread_id.to_string(),
+            self.quote_jump = Some(QuoteJump::new(
+                thread_id.to_string(),
                 reference,
-                highlight_until: std::time::Instant::now() + std::time::Duration::from_secs(5),
-                scroll_pending: true,
-            });
+                Duration::from_secs(5),
+            ));
         } else {
+            self.load_selected_local_history();
             self.show_toast("Chưa tải tin nhắn gốc — hãy tải thêm lịch sử rồi thử lại.");
         }
     }
@@ -9911,8 +10047,25 @@ impl ZaloGuiApp {
                         &new_msg_id,
                         new_ts,
                     );
+                    record_edit_history_cache_entry(
+                        &mut self.edit_history_cache,
+                        &old_msg_id,
+                        &new_msg_id,
+                        &thread_id,
+                        &old_text,
+                        new_ts,
+                    );
+                    if let Some((open_id, open_text)) = self.edit_history_open.as_mut() {
+                        if !old_msg_id.is_empty() && *open_id == old_msg_id {
+                            if !new_msg_id.is_empty() {
+                                *open_id = new_msg_id.clone();
+                            }
+                            *open_text = new_text.clone();
+                        }
+                    }
                     self.persist_gui_db_write_async(worker::GuiDbWrite::SaveMessageEdit {
-                        msg_id: old_msg_id,
+                        old_msg_id,
+                        new_msg_id,
                         thread_id,
                         old_text,
                         edited_at: new_ts,
@@ -12218,16 +12371,30 @@ const HIDDEN_HEARTBEAT: Duration = Duration::from_millis(150);
 pub(super) static URGENT_UI_WAKEUP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Scales `egui::Event::MouseWheel` events by `scroll_scale` unless an image viewer
+/// overlay is open (where one wheel notch must always map to one zoom step).
+pub fn apply_wheel_scroll_scale(
+    events: &mut [egui::Event],
+    scroll_scale: f32,
+    image_viewer_open: bool,
+) {
+    if image_viewer_open || (scroll_scale - 1.0).abs() <= f32::EPSILON {
+        return;
+    }
+    for event in events {
+        if let egui::Event::MouseWheel { delta, .. } = event {
+            *delta *= scroll_scale;
+        }
+    }
+}
+
 impl eframe::App for ZaloGuiApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        let scroll_scale = self.settings.normalized_scroll_speed();
-        if (scroll_scale - 1.0).abs() > f32::EPSILON {
-            for event in &mut raw_input.events {
-                if let egui::Event::MouseWheel { delta, .. } = event {
-                    *delta *= scroll_scale;
-                }
-            }
-        }
+        apply_wheel_scroll_scale(
+            &mut raw_input.events,
+            self.settings.normalized_scroll_speed(),
+            self.image_viewer.is_some(),
+        );
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

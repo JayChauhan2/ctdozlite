@@ -45,19 +45,26 @@ pub(crate) mod workspace;
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
-    insert_newline_replacing_selection, is_active_mention_already_committed,
+    filter_quick_message_candidates, insert_newline_replacing_selection,
+    insert_text_replacing_selection, is_active_mention_already_committed,
+    is_quick_messages_composer_enabled,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
-    render_clamped_centered_banner, replace_active_mention_in_text, sanitize_sidebar_preview_text,
-    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit,
+    render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
+    sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang, ChatFolderEntryLayout,
+    ChatStreamFrameOpts, SidebarSearchHit,
+};
+pub use stickers::{
+    is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
 };
 pub use messages::{
     classify_oa_banner_state, compute_oa_banner_size, compute_oa_card_width,
     compute_video_thumb_size, cover_uv_for, extract_oa_card_view, image_file_preview_size,
     is_displayable_sender_name, media_source_size, normalize_oa_card_copy, oa_card_has_banner,
     parse_inline_md_runs, parse_inline_md_runs_for_message, photo_display_size,
-    render_oa_card_for_test, resolve_oa_card_header, resolve_oa_card_primary_url,
-    voice_duration_secs, InlineMdRun, OaBannerState,
+    render_oa_card_for_test, resolve_excel_paste_action, resolve_oa_card_header,
+    resolve_oa_card_primary_url, voice_duration_secs, ExcelPasteAction, InlineMdRun,
+    OaBannerState,
 };
 use messages::*;
 use poll_card::*;
@@ -3753,6 +3760,7 @@ pub struct ZaloGuiApp {
     failed_sticker_packs: HashSet<u64>,
     pinned_sticker_packs: Vec<(u64, String)>,
     sticker_search_query: String,
+    gif_search_query: String,
     sticker_search_results: Vec<crate::chat::StickerItem>,
     sticker_search_loading: bool,
     last_sticker_search_dispatched: String,
@@ -3782,6 +3790,8 @@ pub struct ZaloGuiApp {
     thread_id_renames: HashMap<String, String>,
     /// Thread that should receive a screenshot still being captured.
     screenshot_attach_thread: Option<String>,
+    /// Dual-format clipboard payload waiting for user choice when `excel_paste_mode == "ask"` (#401).
+    pending_excel_paste: Option<PendingExcelPaste>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
@@ -3974,6 +3984,7 @@ pub struct ZaloGuiApp {
     remind_pick_msg: Option<(String, String, String)>,
     remind_custom_open: bool,
     remind_custom_input: String,
+    remind_custom_error: Option<String>,
     /// Tin đang sửa (WaveA3): None = không sửa; Some = editor mở với text cũ.
     pub(crate) editing_message: Option<EditingMessage>,
     /// Lịch sử bản cũ đã nạp (msg_id → records) để vẽ modal (WaveA3).
@@ -4707,6 +4718,7 @@ impl ZaloGuiApp {
                 .map(|&(cid, title)| (cid, title.to_string()))
                 .collect(),
             sticker_search_query: String::new(),
+            gif_search_query: String::new(),
             sticker_search_results: Vec::new(),
             sticker_search_loading: false,
             last_sticker_search_dispatched: String::new(),
@@ -4731,6 +4743,7 @@ impl ZaloGuiApp {
             parked_attachments: HashMap::new(),
             thread_id_renames: HashMap::new(),
             screenshot_attach_thread: None,
+            pending_excel_paste: None,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
@@ -4872,6 +4885,7 @@ impl ZaloGuiApp {
             remind_pick_msg: None,
             remind_custom_open: false,
             remind_custom_input: String::new(),
+            remind_custom_error: None,
             editing_message: None,
             edit_history_cache: HashMap::new(),
             edit_history_open: None,
@@ -6080,6 +6094,50 @@ impl ZaloGuiApp {
         self.scheduled_items =
             crate::scheduler::list_pending_scheduled(&db, None).unwrap_or_default();
     }
+
+    /// Atomically claim a scheduled message as `'sending'` and dispatch immediate delivery
+    /// without deleting the row up front; reverts to `'failed'` if the worker is unavailable.
+    pub(super) fn trigger_send_scheduled_now(&mut self, item_id: i64) {
+        let sched_db = crate::store::db_path_for_account(&self.user_uin);
+        match crate::scheduler::claim_scheduled_message_now(&sched_db, item_id) {
+            Ok(Some(claimed)) => {
+                let dispatched = WORKER_TX
+                    .get()
+                    .map(|tx| {
+                        tx.send(WorkerCmd::SendScheduledNow {
+                            db_path: sched_db.clone(),
+                            item: claimed.clone(),
+                        })
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                if dispatched {
+                    self.refresh_scheduled_items();
+                    self.show_toast("Đang gửi ngay tin nhắn hẹn giờ…");
+                } else {
+                    let _ = crate::scheduler::mark_scheduled_failed(
+                        &sched_db,
+                        claimed.id,
+                        "Không thể gửi khi ngoại tuyến hoặc tiến trình gửi chưa sẵn sàng",
+                    );
+                    self.refresh_scheduled_items();
+                    self.show_toast(
+                        "⚠ Không gửi được ngay: tiến trình gửi chưa sẵn sàng (đã giữ lại để thử lại)",
+                    );
+                }
+            }
+            Ok(None) => {
+                self.refresh_scheduled_items();
+                self.show_toast(
+                    "Tin nhắn hẹn giờ đang được gửi hoặc không còn trong hàng đợi",
+                );
+            }
+            Err(e) => {
+                self.refresh_scheduled_items();
+                self.show_toast(format!("⚠ Lỗi chuẩn bị gửi ngay: {e}"));
+            }
+        }
+    }
     /// Tải lại hộp Đã lưu từ DB acc hiện tại (WaveA2).
     pub(super) fn refresh_saved_items(&mut self) {
         let db = crate::store::db_path_for_account(&self.user_uin);
@@ -7206,6 +7264,7 @@ impl ZaloGuiApp {
         self.editing_message = None;
         self.edit_history_open = None;
         self.remind_pick_msg = None;
+        self.remind_custom_error = None;
         self.vanish_picker_open = false;
         self.sticker_picker_open = false;
         self.sticker_picker_last_rect = None;
@@ -9390,6 +9449,7 @@ impl ZaloGuiApp {
                     self.remind_pick_msg = None;
                     self.remind_custom_open = false;
                     self.remind_custom_input.clear();
+                    self.remind_custom_error = None;
                     self.input_message.clear();
                     self.composer_prev_text.clear();
                     self.replying_to = None;
@@ -11190,8 +11250,33 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::ScheduledListUpdated => {
                     let prev_cnt = self.scheduled_items.len();
+                    let prev_failed_ids: HashSet<i64> = self
+                        .scheduled_items
+                        .iter()
+                        .filter(|s| s.status == "failed")
+                        .map(|s| s.id)
+                        .collect();
                     self.refresh_scheduled_items();
-                    if self.scheduled_items.len() < prev_cnt {
+                    let newly_failed: Vec<&crate::scheduler::ScheduledMessage> = self
+                        .scheduled_items
+                        .iter()
+                        .filter(|s| s.status == "failed" && !prev_failed_ids.contains(&s.id))
+                        .collect();
+                    if let Some(first_fail) = newly_failed.first() {
+                        let reason = if first_fail.error_msg.trim().is_empty() {
+                            "Không thể gửi tin nhắn hẹn giờ".to_string()
+                        } else {
+                            first_fail.error_msg.trim().to_string()
+                        };
+                        if newly_failed.len() > 1 {
+                            self.show_toast(format!(
+                                "⚠ {} tin hẹn giờ gửi thất bại (vd: {reason})",
+                                newly_failed.len()
+                            ));
+                        } else {
+                            self.show_toast(format!("⚠ Tin hẹn giờ gửi thất bại: {reason}"));
+                        }
+                    } else if self.scheduled_items.len() < prev_cnt {
                         if self.settings.enable_notifications
                             && self.settings.play_notification_sound
                         {
@@ -15255,6 +15340,7 @@ impl ZaloGuiApp {
         self.pending_attachments.clear();
         self.parked_attachments.clear();
         self.thread_id_renames.clear();
+        self.pending_excel_paste = None;
     }
 
     /// Stop an in-progress recording and drop the switch prompt that belonged to it.
@@ -15418,8 +15504,12 @@ impl ZaloGuiApp {
     }
 
     /// Queue whatever the clipboard holds: copied files first (decoded on the worker),
-    /// otherwise a raw bitmap. Returns `false` when there is nothing attachable.
+    /// otherwise a raw bitmap respecting `settings.excel_paste_mode` when text is also present.
+    /// Returns `true` when the paste was handled (and any `egui::Event::Paste` should be swallowed).
     fn paste_clipboard_attachments(&mut self, ctx: &egui::Context) -> bool {
+        if self.pending_excel_paste.is_some() {
+            return false;
+        }
         let files = attachments::read_clipboard_file_list();
         if !files.is_empty() {
             if let Some(tx) = WORKER_TX.get() {
@@ -15430,12 +15520,41 @@ impl ZaloGuiApp {
             }
             return true;
         }
-        match read_clipboard_image_to_png() {
-            Some((path, w, h, image)) => {
+        let clipboard_text = extract_egui_paste_text(ctx).or_else(read_clipboard_text);
+        let has_text = clipboard_text.is_some();
+        if has_text
+            && resolve_excel_paste_action(&self.settings.excel_paste_mode, true, true)
+                == ExcelPasteAction::PasteText
+        {
+            return false;
+        }
+        let Some((path, w, h, image)) = read_clipboard_image_to_png() else {
+            return false;
+        };
+        match resolve_excel_paste_action(&self.settings.excel_paste_mode, has_text, true) {
+            ExcelPasteAction::AttachImage => {
                 self.queue_decoded_image(ctx, path, w, h, image);
                 true
             }
-            None => false,
+            ExcelPasteAction::PasteText => {
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+            ExcelPasteAction::AskUser => {
+                let thread_id = self
+                    .threads
+                    .get(self.selected_thread_index)
+                    .map(|t| t.id.clone());
+                self.pending_excel_paste = Some(PendingExcelPaste {
+                    text: clipboard_text.unwrap_or_default(),
+                    image_path: path,
+                    image_width: w,
+                    image_height: h,
+                    image_preview: image,
+                    thread_id,
+                });
+                true
+            }
         }
     }
 

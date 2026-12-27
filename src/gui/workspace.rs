@@ -10636,7 +10636,9 @@ impl ZaloGuiApp {
                             self.pending_voice_switch = None;
                             self.show_toast(err);
                         } else {
-                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            if self.pending_voice_switch.is_none()
+                                && ui.input(|i| i.key_pressed(Key::Escape))
+                            {
                                 voice_cancel = true;
                             }
                             let level = crate::media::mic_level_permille();
@@ -13645,12 +13647,16 @@ impl ZaloGuiApp {
             if stay || ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.pending_voice_switch = None;
             } else if cancel_and_switch {
-                if let Some(next) = self.pending_voice_switch.take() {
-                    if let Some(rec) = self.voice_recorder.take() {
-                        rec.cancel();
+                if let Some(dest) = self.pending_voice_switch.take() {
+                    let ids: Vec<String> = self
+                        .threads
+                        .iter()
+                        .map(|thread| thread.id.clone())
+                        .collect();
+                    if let Some(next) = voice_switch_index(&ids, &dest) {
+                        self.cancel_voice_recording();
+                        self.switch_thread_with_draft(next);
                     }
-                    self.voice_record_thread = None;
-                    self.switch_thread_with_draft(next);
                 }
             }
         } else if self.pending_voice_switch.is_some() {
@@ -13731,6 +13737,7 @@ impl ZaloGuiApp {
                 });
             if confirmed_delete {
                 self.delete_local_thread_async(&del_tid);
+                let removed_open = self.composer_thread_id() == del_tid;
                 if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
                     if del_idx < self.threads.len() {
                         Some(del_idx)
@@ -13744,6 +13751,7 @@ impl ZaloGuiApp {
                         self.selected_thread_index = self.threads.len() - 1;
                     }
                 }
+                self.drop_removed_thread_media(&del_tid, removed_open);
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::DeleteThread {
                         thread_id: del_tid,
@@ -13838,6 +13846,7 @@ impl ZaloGuiApp {
                 });
             if confirmed_leave {
                 self.delete_local_thread_async(&del_tid);
+                let removed_open = self.composer_thread_id() == del_tid;
                 if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
                     if del_idx < self.threads.len() {
                         Some(del_idx)
@@ -13850,6 +13859,7 @@ impl ZaloGuiApp {
                         self.selected_thread_index = self.threads.len() - 1;
                     }
                 }
+                self.drop_removed_thread_media(&del_tid, removed_open);
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::LeaveGroup {
                         uin: self.user_uin.clone(),

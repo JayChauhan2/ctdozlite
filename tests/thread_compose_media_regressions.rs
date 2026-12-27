@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use zalo_rust::gui::{
-    attachment_batch_targets_open_thread, park_thread_attachments, restore_thread_attachments,
-    voice_send_thread, voice_thread_switch, VoiceThreadSwitch,
+    attachment_batch_still_acceptable, attachment_batch_targets_open_thread,
+    park_thread_attachments, restore_thread_attachments, screenshot_attach_origin,
+    voice_send_thread, voice_switch_index, voice_thread_switch, VoiceThreadSwitch,
 };
 
 #[test]
@@ -60,4 +61,56 @@ fn a_voice_note_keeps_the_thread_where_recording_started() {
     assert_eq!(voice_send_thread(Some("chat-a"), "chat-b"), "chat-a");
     assert_eq!(voice_send_thread(None, "chat-b"), "chat-b");
     assert_eq!(voice_send_thread(Some(""), "chat-b"), "chat-b");
+}
+
+#[test]
+fn a_finished_batch_is_dropped_after_logout_lock_switch_or_a_missing_thread() {
+    assert!(attachment_batch_still_acceptable(
+        true, false, false, "chat-a", true
+    ));
+    assert!(!attachment_batch_still_acceptable(
+        false, false, false, "chat-a", true
+    ));
+    assert!(!attachment_batch_still_acceptable(
+        true, true, false, "chat-a", true
+    ));
+    assert!(!attachment_batch_still_acceptable(
+        true, false, true, "chat-a", true
+    ));
+    assert!(!attachment_batch_still_acceptable(
+        true, false, false, "", true
+    ));
+    assert!(!attachment_batch_still_acceptable(
+        true, false, false, "chat-a", false
+    ));
+}
+
+#[test]
+fn a_screenshot_without_a_remembered_thread_does_not_use_the_open_chat() {
+    assert_eq!(screenshot_attach_origin(Some("chat-a")), Some("chat-a"));
+    assert_eq!(screenshot_attach_origin(None), None);
+    assert_eq!(screenshot_attach_origin(Some("")), None);
+}
+
+#[test]
+fn confirming_a_voice_switch_follows_the_thread_id_after_the_list_moves() {
+    let threads = vec![
+        "chat-a".to_string(),
+        "chat-d".to_string(),
+        "chat-b".to_string(),
+        "chat-c".to_string(),
+    ];
+    assert_eq!(voice_switch_index(&threads, "chat-b"), Some(2));
+    let after_delete = vec![
+        "chat-a".to_string(),
+        "chat-b".to_string(),
+        "chat-c".to_string(),
+    ];
+    assert_eq!(
+        voice_switch_index(&after_delete, "chat-b"),
+        Some(1),
+        "index 2 now names chat C, so the prompt must follow chat B's id"
+    );
+    let without_destination = vec!["chat-a".to_string(), "chat-c".to_string()];
+    assert_eq!(voice_switch_index(&without_destination, "chat-b"), None);
 }

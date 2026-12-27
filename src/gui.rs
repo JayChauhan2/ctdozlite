@@ -3652,8 +3652,8 @@ pub struct ZaloGuiApp {
     /// Thread that owns the in-progress voice note. Send uses this id, not the thread open later.
     voice_record_thread: Option<String>,
     voice_record_is_group: bool,
-    /// Thread index to open after the user cancels the recording, or `None` while the prompt is closed.
-    pending_voice_switch: Option<usize>,
+    /// Thread id to open after the user cancels the recording, or `None` while the prompt is closed.
+    pending_voice_switch: Option<String>,
     pub(crate) voice_player: Option<crate::audio::VoicePlaybackHandle>,
     pub(crate) voice_loading_msg_id: Option<String>,
 
@@ -4311,6 +4311,34 @@ fn thread_texts(threads: &[Thread]) -> impl Iterator<Item = &str> {
     threads.iter().flat_map(|t| {
         std::iter::once(t.name.as_str()).chain(t.messages.iter().map(|m| m.text.as_str()))
     })
+}
+
+/// True when a finished attachment or screenshot may still join a composer.
+/// Logout, lock, an account switch, or a thread that is no longer known drops the batch.
+pub fn attachment_batch_still_acceptable(
+    logged_in: bool,
+    app_locked: bool,
+    account_switch_in_flight: bool,
+    thread_id: &str,
+    thread_known: bool,
+) -> bool {
+    logged_in && !app_locked && !account_switch_in_flight && !thread_id.is_empty() && thread_known
+}
+
+/// Screenshot destination remembered when the capture started.
+/// `None` means the capture was invalidated and must not fall back to the open chat.
+pub fn screenshot_attach_origin(remembered: Option<&str>) -> Option<&str> {
+    remembered.filter(|thread_id| !thread_id.is_empty())
+}
+
+/// Current index of the thread a voice-switch prompt named, if that thread is still listed.
+pub fn voice_switch_index(thread_ids: &[String], pending_id: &str) -> Option<usize> {
+    if pending_id.is_empty() {
+        return None;
+    }
+    thread_ids
+        .iter()
+        .position(|thread_id| thread_id == pending_id)
 }
 
 impl ZaloGuiApp {
@@ -6463,7 +6491,7 @@ impl ZaloGuiApp {
         if voice_thread_switch(self.voice_recorder.is_some(), recording_thread, &new_tid)
             == VoiceThreadSwitch::Confirm
         {
-            self.pending_voice_switch = Some(new_index);
+            self.pending_voice_switch = Some(new_tid);
             return;
         }
         if let Some(em) = self.editing_message.take() {
@@ -7418,9 +7446,7 @@ impl ZaloGuiApp {
         self.reaction_unread_counts.clear();
         self.notified_msg_ids.clear();
         self.last_sent_seen.clear();
-        self.voice_recorder = None;
-        self.voice_record_thread = None;
-        self.pending_voice_switch = None;
+        self.cancel_voice_recording();
         self.voice_player = None;
         self.voice_loading_msg_id = None;
         if let Ok(mut watch) = VANISH_THREADS.lock() {
@@ -8234,9 +8260,7 @@ impl ZaloGuiApp {
                         self.reaction_unread_counts.clear();
                         self.notified_msg_ids.clear();
                         self.last_sent_seen.clear();
-                        self.voice_recorder = None;
-                        self.voice_record_thread = None;
-                        self.pending_voice_switch = None;
+                        self.cancel_voice_recording();
                         self.voice_player = None;
                         self.voice_loading_msg_id = None;
                         self.history_reached_start.clear();
@@ -9107,9 +9131,7 @@ impl ZaloGuiApp {
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
                     self.last_sent_seen.clear();
-                    self.voice_recorder = None;
-                    self.voice_record_thread = None;
-                    self.pending_voice_switch = None;
+                    self.cancel_voice_recording();
                     self.voice_player = None;
                     self.voice_loading_msg_id = None;
                     self.history_reached_start.clear();
@@ -9226,9 +9248,7 @@ impl ZaloGuiApp {
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
                     self.last_sent_seen.clear();
-                    self.voice_recorder = None;
-                    self.voice_record_thread = None;
-                    self.pending_voice_switch = None;
+                    self.cancel_voice_recording();
                     self.voice_player = None;
                     self.voice_loading_msg_id = None;
                     self.unread_counts = unread_counts_from_read_points(&threads);
@@ -10153,12 +10173,16 @@ impl ZaloGuiApp {
                     height,
                     image,
                 } => {
-                    let origin = self
-                        .screenshot_attach_thread
-                        .take()
-                        .unwrap_or_else(|| self.composer_thread_id());
-                    self.queue_decoded_image_for(ctx, &origin, path, width, height, image);
-                    self.status_msg = format!("Đã chụp ảnh màn hình ({width}×{height} px)");
+                    if let Some(origin) =
+                        screenshot_attach_origin(self.screenshot_attach_thread.as_deref())
+                            .map(str::to_string)
+                    {
+                        self.screenshot_attach_thread = None;
+                        self.queue_decoded_image_for(ctx, &origin, path, width, height, image);
+                        self.status_msg = format!("Đã chụp ảnh màn hình ({width}×{height} px)");
+                    } else {
+                        self.screenshot_attach_thread = None;
+                    }
                 }
                 GuiEvent::AttachmentsPrepared { thread_id, batch } => {
                     self.queue_attachments(ctx, &thread_id, batch.items, batch.truncated);
@@ -14978,6 +15002,7 @@ impl ZaloGuiApp {
         self.is_logged_in = false;
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
+        self.cancel_voice_recording();
         self.account_switch_in_flight = false;
         self.clear_map_cache_and_viewer();
         self.user_name.clear();
@@ -15095,6 +15120,36 @@ impl ZaloGuiApp {
         self.parked_attachments.clear();
     }
 
+    /// Stop an in-progress recording and drop the switch prompt that belonged to it.
+    pub(super) fn cancel_voice_recording(&mut self) {
+        if let Some(rec) = self.voice_recorder.take() {
+            rec.cancel();
+        }
+        self.voice_record_thread = None;
+        self.pending_voice_switch = None;
+    }
+
+    /// Drop composer media that belonged to a thread the user deleted or left.
+    /// If that thread was open, restore the queue of the chat that is selected now.
+    pub(super) fn drop_removed_thread_media(&mut self, thread_id: &str, removed_open: bool) {
+        self.parked_attachments.remove(thread_id);
+        if removed_open {
+            self.pending_attachments.clear();
+            let next = self.composer_thread_id();
+            if !next.is_empty() && next != thread_id {
+                self.pending_attachments =
+                    restore_thread_attachments(&mut self.parked_attachments, &next);
+            }
+        }
+        let owns_recording = self.voice_record_thread.as_deref() == Some(thread_id)
+            || (removed_open && self.voice_recorder.is_some());
+        if owns_recording {
+            self.cancel_voice_recording();
+        } else if self.pending_voice_switch.as_deref() == Some(thread_id) {
+            self.pending_voice_switch = None;
+        }
+    }
+
     /// Remember the open thread so a screenshot that finishes after a switch still
     /// lands on the conversation that started the capture.
     pub(super) fn remember_screenshot_attach_thread(&mut self) {
@@ -15116,6 +15171,16 @@ impl ZaloGuiApp {
         items: Vec<attachments::PreparedAttachment>,
         truncated: usize,
     ) -> usize {
+        let thread_known = self.threads.iter().any(|thread| thread.id == thread_id);
+        if !attachment_batch_still_acceptable(
+            self.is_logged_in,
+            self.app_locked,
+            self.account_switch_in_flight,
+            thread_id,
+            thread_known,
+        ) {
+            return 0;
+        }
         let open_thread = self.composer_thread_id();
         let queue_on_open =
             thread_id.is_empty() || attachment_batch_targets_open_thread(thread_id, &open_thread);
@@ -15392,7 +15457,11 @@ impl ZaloGuiApp {
         {
             return;
         }
-        self.remember_screenshot_attach_thread();
+        // A helper disconnect falls back in-process for the capture already
+        // started. Keep the thread remembered then, including after a switch.
+        if allow_helper {
+            self.remember_screenshot_attach_thread();
+        }
         if allow_helper {
             self.ensure_screenshot_helper(ctx);
             let mut helper_failed = false;
@@ -15473,10 +15542,15 @@ impl ZaloGuiApp {
                     return;
                 }
                 if let Some((path, width, height, image)) = finalize_clipboard_rgba_image(rgba) {
-                    let origin = self
-                        .screenshot_attach_thread
-                        .take()
-                        .unwrap_or_else(|| self.composer_thread_id());
+                    let Some(origin) =
+                        screenshot_attach_origin(self.screenshot_attach_thread.as_deref())
+                            .map(str::to_string)
+                    else {
+                        self.screenshot_attach_thread = None;
+                        self.show_toast("Không thể chèn ảnh chụp màn hình");
+                        return;
+                    };
+                    self.screenshot_attach_thread = None;
                     let added =
                         self.queue_decoded_image_for(ctx, &origin, path, width, height, image);
                     if added > 0 {

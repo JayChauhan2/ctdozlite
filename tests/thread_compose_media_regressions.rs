@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use zalo_rust::gui::{
     attachment_batch_still_acceptable, attachment_batch_targets_open_thread,
-    migrate_parked_thread_key, park_thread_attachments, restore_thread_attachments,
-    screenshot_attach_origin, selected_index_after_removal, voice_send_thread,
-    voice_switch_index, voice_thread_switch, VoiceThreadSwitch,
+    migrate_parked_thread_key, park_thread_attachments, resolve_renamed_thread_id,
+    restore_thread_attachments, screenshot_attach_origin, selected_index_after_removal,
+    voice_send_thread, voice_switch_index, voice_thread_switch, VoiceThreadSwitch,
 };
 
 #[test]
@@ -137,4 +137,25 @@ fn a_changed_thread_id_keeps_the_parked_files() {
         vec!["anh-a.png"]
     );
     assert!(restore_thread_attachments(&mut parked, "chat-a").is_empty());
+}
+
+#[test]
+fn a_finish_that_started_before_the_id_changed_still_finds_the_chat() {
+    let mut renames = HashMap::new();
+    renames.insert("chat-a".to_string(), "chat-a-new".to_string());
+    let listed = vec!["chat-a-new".to_string(), "chat-b".to_string()];
+    assert_eq!(
+        resolve_renamed_thread_id(&listed, &renames, "chat-a"),
+        "chat-a-new"
+    );
+    let still_listed = vec!["chat-a".to_string(), "chat-b".to_string()];
+    assert_eq!(
+        resolve_renamed_thread_id(&still_listed, &renames, "chat-a"),
+        "chat-a",
+        "an id that is still listed must not be rewritten"
+    );
+    assert_eq!(
+        resolve_renamed_thread_id(&listed, &renames, "chat-gone"),
+        "chat-gone"
+    );
 }

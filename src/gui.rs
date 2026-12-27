@@ -3778,6 +3778,8 @@ pub struct ZaloGuiApp {
     pending_attachments: Vec<attachments::PendingAttachment>,
     /// Attachment queues parked while another conversation is open, keyed by thread id.
     parked_attachments: HashMap<String, Vec<attachments::PendingAttachment>>,
+    /// Old thread id to the id that replaced it, so a finish that started before the change still finds the chat.
+    thread_id_renames: HashMap<String, String>,
     /// Thread that should receive a screenshot still being captured.
     screenshot_attach_thread: Option<String>,
     unread_counts: HashMap<String, usize>,
@@ -4362,6 +4364,26 @@ pub fn selected_index_after_removal(
     }
 }
 
+/// Follow a thread-id rename when the old id is no longer in the list.
+/// An id that is still listed stays as it is, so a later chat cannot inherit the rename.
+pub fn resolve_renamed_thread_id(
+    thread_ids: &[String],
+    renames: &HashMap<String, String>,
+    thread_id: &str,
+) -> String {
+    if thread_id.is_empty() || thread_ids.iter().any(|known| known == thread_id) {
+        return thread_id.to_string();
+    }
+    let mut current = thread_id.to_string();
+    for _ in 0..8 {
+        match renames.get(&current) {
+            Some(next) if next != &current => current = next.clone(),
+            _ => break,
+        }
+    }
+    current
+}
+
 /// Move a parked attachment queue when a contact's thread id changes.
 pub fn migrate_parked_thread_key<T>(
     parked: &mut HashMap<String, Vec<T>>,
@@ -4707,6 +4729,7 @@ impl ZaloGuiApp {
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
             parked_attachments: HashMap::new(),
+            thread_id_renames: HashMap::new(),
             screenshot_attach_thread: None,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
@@ -15231,6 +15254,7 @@ impl ZaloGuiApp {
     fn clear_pending_attachments(&mut self) {
         self.pending_attachments.clear();
         self.parked_attachments.clear();
+        self.thread_id_renames.clear();
     }
 
     /// Stop an in-progress recording and drop the switch prompt that belonged to it.
@@ -15247,6 +15271,13 @@ impl ZaloGuiApp {
         migrate_parked_thread_key(&mut self.parked_attachments, old_id, new_id);
         if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
             return;
+        }
+        self.thread_id_renames
+            .insert(old_id.to_string(), new_id.to_string());
+        for renamed in self.thread_id_renames.values_mut() {
+            if renamed == old_id {
+                *renamed = new_id.to_string();
+            }
         }
         if self.voice_record_thread.as_deref() == Some(old_id) {
             self.voice_record_thread = Some(new_id.to_string());
@@ -15301,7 +15332,14 @@ impl ZaloGuiApp {
         items: Vec<attachments::PreparedAttachment>,
         truncated: usize,
     ) -> usize {
-        let thread_known = self.threads.iter().any(|thread| thread.id == thread_id);
+        let ids: Vec<String> = self
+            .threads
+            .iter()
+            .map(|thread| thread.id.clone())
+            .collect();
+        let thread_id = resolve_renamed_thread_id(&ids, &self.thread_id_renames, thread_id);
+        let thread_id = thread_id.as_str();
+        let thread_known = ids.iter().any(|known| known == thread_id);
         if !attachment_batch_still_acceptable(
             self.is_logged_in,
             self.app_locked,

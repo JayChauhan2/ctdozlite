@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use zalo_rust::gui::{
     attachment_batch_still_acceptable, attachment_batch_targets_open_thread,
-    park_thread_attachments, restore_thread_attachments, screenshot_attach_origin,
-    voice_send_thread, voice_switch_index, voice_thread_switch, VoiceThreadSwitch,
+    migrate_parked_thread_key, park_thread_attachments, restore_thread_attachments,
+    screenshot_attach_origin, selected_index_after_removal, voice_send_thread,
+    voice_switch_index, voice_thread_switch, VoiceThreadSwitch,
 };
 
 #[test]
@@ -113,4 +114,27 @@ fn confirming_a_voice_switch_follows_the_thread_id_after_the_list_moves() {
     );
     let without_destination = vec!["chat-a".to_string(), "chat-c".to_string()];
     assert_eq!(voice_switch_index(&without_destination, "chat-b"), None);
+}
+
+#[test]
+fn removing_an_earlier_thread_keeps_the_selected_chat() {
+    let remaining = vec!["chat-a".to_string(), "chat-b".to_string()];
+    assert_eq!(
+        selected_index_after_removal(&remaining, "chat-a", 1),
+        0,
+        "deleting the chat above A must not leave A's files on chat B"
+    );
+    assert_eq!(selected_index_after_removal(&remaining, "chat-x", 0), 0);
+}
+
+#[test]
+fn a_changed_thread_id_keeps_the_parked_files() {
+    let mut parked = HashMap::new();
+    park_thread_attachments(&mut parked, "chat-a", &mut vec!["anh-a.png"]);
+    migrate_parked_thread_key(&mut parked, "chat-a", "chat-a-new");
+    assert_eq!(
+        restore_thread_attachments(&mut parked, "chat-a-new"),
+        vec!["anh-a.png"]
+    );
+    assert!(restore_thread_attachments(&mut parked, "chat-a").is_empty());
 }

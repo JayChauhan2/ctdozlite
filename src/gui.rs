@@ -4331,6 +4331,43 @@ pub fn screenshot_attach_origin(remembered: Option<&str>) -> Option<&str> {
     remembered.filter(|thread_id| !thread_id.is_empty())
 }
 
+/// Keep the selected chat selected after another thread is removed.
+/// If the selected chat itself was removed, keep the old index, clamped to the list.
+pub fn selected_index_after_removal(
+    thread_ids: &[String],
+    selected_id: &str,
+    previous_index: usize,
+) -> usize {
+    if !selected_id.is_empty() {
+        if let Some(index) = thread_ids.iter().position(|thread_id| thread_id == selected_id) {
+            return index;
+        }
+    }
+    if thread_ids.is_empty() {
+        0
+    } else {
+        previous_index.min(thread_ids.len() - 1)
+    }
+}
+
+/// Move a parked attachment queue when a contact's thread id changes.
+pub fn migrate_parked_thread_key<T>(
+    parked: &mut HashMap<String, Vec<T>>,
+    old_id: &str,
+    new_id: &str,
+) {
+    if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+        return;
+    }
+    let Some(mut queue) = parked.remove(old_id) else {
+        return;
+    };
+    if queue.is_empty() {
+        return;
+    }
+    parked.entry(new_id.to_string()).or_default().append(&mut queue);
+}
+
 /// Current index of the thread a voice-switch prompt named, if that thread is still listed.
 pub fn voice_switch_index(thread_ids: &[String], pending_id: &str) -> Option<usize> {
     if pending_id.is_empty() {
@@ -8339,12 +8376,19 @@ impl ZaloGuiApp {
                     }
                     if let Some(page) = thread {
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
-                        if let Some(selected) = self
+                        let renamed = if let Some(selected) = self
                             .threads
                             .iter_mut()
                             .find(|selected| selected.id == selected_id)
                         {
+                            let old_id = selected.id.clone();
                             crate::chat::merge_thread_into(selected, page, true);
+                            Some((old_id, selected.id.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((old_id, new_id)) = renamed {
+                            self.retarget_thread_media(&old_id, &new_id);
                         }
                         self.reconcile_draft_reply_quotes();
                     } else {
@@ -8412,6 +8456,7 @@ impl ZaloGuiApp {
                                 &mut nt,
                                 now_ts,
                             );
+                            let mut renamed_thread = None;
                             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == nt.id)
                             {
                                 let is_thread_muted = crate::unread::is_thread_muted(
@@ -8771,7 +8816,9 @@ impl ZaloGuiApp {
                                 {
                                     nt.vanish = None;
                                 }
+                                let old_id = existing.id.clone();
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                let new_id = existing.id.clone();
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
                                     existing.unread.muted = true;
@@ -8783,6 +8830,7 @@ impl ZaloGuiApp {
                                     existing.unread.muted = false;
                                     existing.unread.muted_until = None;
                                 }
+                                renamed_thread = Some((old_id, new_id));
                             } else if !nt.id.is_empty() && nt.id != "0" {
                                 // Brand-new thread chưa có read-point (#1445): đây là lần
                                 // đầu thấy thread (history load hoặc poll đầu), KHÔNG
@@ -8952,6 +9000,9 @@ impl ZaloGuiApp {
                                     }
                                 }
                                 self.threads.push(nt);
+                            }
+                            if let Some((old_id, new_id)) = renamed_thread {
+                                self.retarget_thread_media(&old_id, &new_id);
                             }
                         }
                         for target in pending_seen_targets {
@@ -15127,6 +15178,23 @@ impl ZaloGuiApp {
         }
         self.voice_record_thread = None;
         self.pending_voice_switch = None;
+    }
+
+    /// Keep parked files and in-flight media owners on a contact whose thread id changed.
+    fn retarget_thread_media(&mut self, old_id: &str, new_id: &str) {
+        migrate_parked_thread_key(&mut self.parked_attachments, old_id, new_id);
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return;
+        }
+        if self.voice_record_thread.as_deref() == Some(old_id) {
+            self.voice_record_thread = Some(new_id.to_string());
+        }
+        if self.pending_voice_switch.as_deref() == Some(old_id) {
+            self.pending_voice_switch = Some(new_id.to_string());
+        }
+        if self.screenshot_attach_thread.as_deref() == Some(old_id) {
+            self.screenshot_attach_thread = Some(new_id.to_string());
+        }
     }
 
     /// Drop composer media that belonged to a thread the user deleted or left.

@@ -10846,6 +10846,7 @@ impl ZaloGuiApp {
                     }
                     if !self.pending_attachments.is_empty()
                         && self.image_viewer.is_none()
+                        && self.pending_voice_switch.is_none()
                         && ui.input(|i| i.key_pressed(Key::Escape))
                     {
                         self.pending_attachments.clear();
@@ -13771,7 +13772,8 @@ impl ZaloGuiApp {
                 });
             if confirmed_delete {
                 self.delete_local_thread_async(&del_tid);
-                let removed_open = self.composer_thread_id() == del_tid;
+                let selected_id = self.composer_thread_id();
+                let removed_open = selected_id == del_tid;
                 if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
                     if del_idx < self.threads.len() {
                         Some(del_idx)
@@ -13780,10 +13782,12 @@ impl ZaloGuiApp {
                     }
                 }) {
                     self.threads.remove(pos);
-                    if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty()
-                    {
-                        self.selected_thread_index = self.threads.len() - 1;
-                    }
+                    let ids: Vec<String> = self.threads.iter().map(|thread| thread.id.clone()).collect();
+                    self.selected_thread_index = crate::gui::selected_index_after_removal(
+                        &ids,
+                        &selected_id,
+                        self.selected_thread_index,
+                    );
                 }
                 self.drop_removed_thread_media(&del_tid, removed_open);
                 if let Some(tx) = WORKER_TX.get() {
@@ -13880,7 +13884,8 @@ impl ZaloGuiApp {
                 });
             if confirmed_leave {
                 self.delete_local_thread_async(&del_tid);
-                let removed_open = self.composer_thread_id() == del_tid;
+                let selected_id = self.composer_thread_id();
+                let removed_open = selected_id == del_tid;
                 if let Some(pos) = self.threads.iter().position(|t| t.id == del_tid).or_else(|| {
                     if del_idx < self.threads.len() {
                         Some(del_idx)
@@ -13889,9 +13894,12 @@ impl ZaloGuiApp {
                     }
                 }) {
                     self.threads.remove(pos);
-                    if self.selected_thread_index >= self.threads.len() && !self.threads.is_empty() {
-                        self.selected_thread_index = self.threads.len() - 1;
-                    }
+                    let ids: Vec<String> = self.threads.iter().map(|thread| thread.id.clone()).collect();
+                    self.selected_thread_index = crate::gui::selected_index_after_removal(
+                        &ids,
+                        &selected_id,
+                        self.selected_thread_index,
+                    );
                 }
                 self.drop_removed_thread_media(&del_tid, removed_open);
                 if let Some(tx) = WORKER_TX.get() {

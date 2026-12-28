@@ -879,7 +879,7 @@ pub enum WorkerCmd {
         caption: String,
         original_hd: bool,
     },
-    TriggerScreenshot,
+    TriggerScreenshot { thread_id: String },
     SendVoice {
         to_id: String,
         is_group: bool,
@@ -8574,11 +8574,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::TriggerScreenshot => {
+                        WorkerCmd::TriggerScreenshot { thread_id } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone);
+                                capture_screen_interactive(gui_tx_clone, ctx_clone, thread_id);
                             });
                         }
                         WorkerCmd::SendVoice {
@@ -11353,9 +11353,14 @@ fn extract_first_video_frame_from_file(path: &std::path::Path) -> Option<Vec<u8>
 }
 
 
-pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::Context) {
+pub(crate) fn capture_screen_interactive(
+    gui_tx: crate::gui::GuiTx,
+    ctx: egui::Context,
+    thread_id: String,
+) {
     #[cfg(target_os = "windows")]
     {
+        let _ = &thread_id;
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
@@ -11413,6 +11418,7 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
                                 {
                                     let _ = std::fs::remove_file(&temp_path);
                                     let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
+                                        thread_id,
                                         path: final_path,
                                         width: w,
                                         height: h,

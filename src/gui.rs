@@ -1668,6 +1668,7 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     ScreenshotCaptured {
+        thread_id: String,
         path: std::path::PathBuf,
         width: u32,
         height: u32,
@@ -6639,9 +6640,11 @@ impl ZaloGuiApp {
     }
 
     /// Đổi thread có giữ nháp: lưu cũ → đổi index → nạp mới (WaveA1).
-    pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) {
+    /// Returns false when a recording keeps the current chat open and asks first.
+    /// Callers must not clear badges or set up a jump for the other chat in that case.
+    pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) -> bool {
         if new_index >= self.threads.len() {
-            return;
+            return false;
         }
         let old_tid = self
             .threads
@@ -6654,7 +6657,7 @@ impl ZaloGuiApp {
             if self.local_history_failed {
                 self.local_history_request = None;
             }
-            return;
+            return true;
         }
         self.local_history_request = None;
         let recording_thread = self
@@ -6665,7 +6668,7 @@ impl ZaloGuiApp {
             == VoiceThreadSwitch::Confirm
         {
             self.pending_voice_switch = Some(new_tid);
-            return;
+            return false;
         }
         if let Some(em) = self.editing_message.take() {
             self.input_message = em.draft;
@@ -6684,6 +6687,7 @@ impl ZaloGuiApp {
         self.force_scroll_to_bottom = true;
         self.chat_render_window = (new_tid, CHAT_RENDER_STEP);
         self.compact_session_memory();
+        true
     }
 
     /// Keep long-running GUI heap usage flat by trimming inactive thread windows and capping caches.
@@ -6822,7 +6826,9 @@ impl ZaloGuiApp {
             .messages
             .iter()
             .any(|m| crate::message_navigation::message_matches_reference(m, &reference));
-        self.switch_thread_with_draft(idx);
+        if !self.switch_thread_with_draft(idx) {
+            return;
+        }
         if apply_reminder_jump_outcome(&mut self.reminder_due_pending, thread_id, msg_id, has_msg) {
             let db = crate::store::db_path_for_account(&self.user_uin);
             if let Ok(mut st) = crate::store::MessageStore::open(&db) {
@@ -7796,11 +7802,12 @@ impl ZaloGuiApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
-                        self.switch_thread_with_draft(idx);
-                        self.composer_focus_pending = true;
-                        self.user_engaged_active_thread = true;
-                        self.unread_counts.remove(&thread_id);
-                        self.reaction_unread_counts.remove(&thread_id);
+                        if self.switch_thread_with_draft(idx) {
+                            self.composer_focus_pending = true;
+                            self.user_engaged_active_thread = true;
+                            self.unread_counts.remove(&thread_id);
+                            self.reaction_unread_counts.remove(&thread_id);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -10456,14 +10463,14 @@ impl ZaloGuiApp {
                     }
                 },
                 GuiEvent::ScreenshotCaptured {
+                    thread_id,
                     path,
                     width,
                     height,
                     image,
                 } => {
                     if let Some(origin) =
-                        screenshot_attach_origin(self.screenshot_attach_thread.as_deref())
-                            .map(str::to_string)
+                        screenshot_attach_origin(Some(thread_id.as_str())).map(str::to_string)
                     {
                         self.screenshot_attach_thread = None;
                         self.queue_decoded_image_for(ctx, &origin, path, width, height, image);

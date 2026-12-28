@@ -3674,8 +3674,9 @@ impl ZaloGuiApp {
                         }
                     });
 
-                if let Some((idx, q_str, msg_id)) = clicked_msg_hit {
-                    self.switch_thread_with_draft(idx);
+                if let Some((idx, q_str, msg_id)) =
+                    clicked_msg_hit.filter(|(idx, _, _)| self.switch_thread_with_draft(*idx))
+                {
                     self.in_chat_search_open = true;
                     self.in_chat_search_focus_pending = true;
                     self.in_chat_search_query = q_str;
@@ -3714,57 +3715,58 @@ impl ZaloGuiApp {
                         });
                     } else {
                         let switched_thread = self.selected_thread_index != resolved_idx;
-                        if switched_thread {
-                            self.switch_thread_with_draft(resolved_idx);
-                        }
-                        self.composer_focus_pending = true;
-                        self.user_engaged_active_thread = true;
-                        self.reaction_unread_counts.remove(&tid);
-                        if self.unread_counts.remove(&tid).is_some() {
-                            self.sync_window_title_unread(ctx);
-                        }
-                        // Lưu read-point để mở app lại không đếm lại (#119, #146).
-                        if let Some(t) = self.threads.get_mut(resolved_idx) {
-                            for m in &t.messages {
-                                if !m.id.is_empty() {
-                                    self.notified_msg_ids.insert(m.id.clone());
+                        let opened =
+                            !switched_thread || self.switch_thread_with_draft(resolved_idx);
+                        if opened {
+                            self.composer_focus_pending = true;
+                            self.user_engaged_active_thread = true;
+                            self.reaction_unread_counts.remove(&tid);
+                            if self.unread_counts.remove(&tid).is_some() {
+                                self.sync_window_title_unread(ctx);
+                            }
+                            // Lưu read-point để mở app lại không đếm lại (#119, #146).
+                            if let Some(t) = self.threads.get_mut(resolved_idx) {
+                                for m in &t.messages {
+                                    if !m.id.is_empty() {
+                                        self.notified_msg_ids.insert(m.id.clone());
+                                    }
+                                }
+                                if let Some(mid) = crate::gui::advance_thread_read_point(t) {
+                                    self.persist_gui_db_write_async(
+                                        super::worker::GuiDbWrite::SetThreadRead {
+                                            thread_id: tid.clone(),
+                                            last_msg_id: mid,
+                                        },
+                                    );
                                 }
                             }
-                            if let Some(mid) = crate::gui::advance_thread_read_point(t) {
-                                self.persist_gui_db_write_async(
-                                    super::worker::GuiDbWrite::SetThreadRead {
-                                        thread_id: tid.clone(),
-                                        last_msg_id: mid,
-                                    },
-                                );
-                            }
-                        }
-                        self.maybe_send_seen_receipt(resolved_idx);
-                        let current_len = self
-                            .threads
-                            .get(resolved_idx)
-                            .map_or(0, |t| t.messages.len());
-                        // Startup/refresh only preloads `PRELOAD_MSGS` (20) messages per thread;
-                        // hydrate deeper once from SQLite (and cloud for groups/Cloud) on first open.
-                        let needs_history = crate::history_sync::should_auto_hydrate_thread(
-                            switched_thread,
-                            current_len,
-                            self.hydrated_threads.contains(&tid)
-                                || self.hydrating_threads.contains(&tid),
-                            self.history_reached_start.contains(&tid),
-                        );
-                        if needs_history {
-                            if let Some(tx) = WORKER_TX.get() {
-                                if tx
-                                    .send(WorkerCmd::LoadGroupHistory {
-                                        group_id: tid.clone(),
-                                        is_group,
-                                        have: current_len,
-                                        user_initiated: false,
-                                    })
-                                    .is_ok()
-                                {
-                                    self.hydrating_threads.insert(tid);
+                            self.maybe_send_seen_receipt(resolved_idx);
+                            let current_len = self
+                                .threads
+                                .get(resolved_idx)
+                                .map_or(0, |t| t.messages.len());
+                            // Startup/refresh only preloads `PRELOAD_MSGS` (20) messages per thread;
+                            // hydrate deeper once from SQLite (and cloud for groups/Cloud) on first open.
+                            let needs_history = crate::history_sync::should_auto_hydrate_thread(
+                                switched_thread,
+                                current_len,
+                                self.hydrated_threads.contains(&tid)
+                                    || self.hydrating_threads.contains(&tid),
+                                self.history_reached_start.contains(&tid),
+                            );
+                            if needs_history {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    if tx
+                                        .send(WorkerCmd::LoadGroupHistory {
+                                            group_id: tid.clone(),
+                                            is_group,
+                                            have: current_len,
+                                            user_initiated: false,
+                                        })
+                                        .is_ok()
+                                    {
+                                        self.hydrating_threads.insert(tid);
+                                    }
                                 }
                             }
                         }
@@ -3942,8 +3944,9 @@ impl ZaloGuiApp {
                             }
                         }
                         ThreadCtxAction::OpenSchedule(idx) => {
-                            self.switch_thread_with_draft(idx);
-                            self.schedule_modal_open = true;
+                            if self.switch_thread_with_draft(idx) {
+                                self.schedule_modal_open = true;
+                            }
                         }
                         ThreadCtxAction::DeleteConv(idx, tid, tname, is_group, last_msg_id) => {
                             self.pending_delete_thread =
@@ -11689,8 +11692,8 @@ impl ZaloGuiApp {
                                 self.begin_screenshot_capture(ui.ctx());
                                 #[cfg(not(target_os = "windows"))]
                                 if let Some(tx) = WORKER_TX.get() {
-                                    self.remember_screenshot_attach_thread();
-                                    let _ = tx.send(WorkerCmd::TriggerScreenshot);
+                                    let thread_id = self.composer_thread_id();
+                                    let _ = tx.send(WorkerCmd::TriggerScreenshot { thread_id });
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                 }
                             }
@@ -12618,8 +12621,8 @@ impl ZaloGuiApp {
                                     self.begin_screenshot_capture(ui.ctx());
                                     #[cfg(not(target_os = "windows"))]
                                     if let Some(tx) = WORKER_TX.get() {
-                                        self.remember_screenshot_attach_thread();
-                                        let _ = tx.send(WorkerCmd::TriggerScreenshot);
+                                        let thread_id = self.composer_thread_id();
+                                        let _ = tx.send(WorkerCmd::TriggerScreenshot { thread_id });
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                     }
                                 }

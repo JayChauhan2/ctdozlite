@@ -2693,8 +2693,9 @@ impl ZaloGuiApp {
             }
             if let Some(tid) = jump_to_tid {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
-                    self.switch_thread_with_draft(idx);
-                    self.unread_counts.remove(&tid);
+                    if self.switch_thread_with_draft(idx) {
+                        self.unread_counts.remove(&tid);
+                    }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -8457,22 +8458,23 @@ impl ZaloGuiApp {
                                     .iter()
                                     .position(|t| t.id == thread_id)
                                     .unwrap_or(idx);
-                                if self.selected_thread_index != resolved_idx {
-                                    self.switch_thread_with_draft(resolved_idx);
-                                }
-                                self.unread_counts.remove(&thread_id);
-                                self.reaction_unread_counts.remove(&thread_id);
-                                if let Some(t) = self.threads.get_mut(resolved_idx) {
-                                    if (is_group || t.name.contains("Cloud của tôi"))
-                                        && t.messages.is_empty()
-                                    {
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::LoadGroupHistory {
-                                                group_id: thread_id,
-                                                is_group,
-                                                have: 0,
-                                                user_initiated: false,
-                                            });
+                                let opened = self.selected_thread_index == resolved_idx
+                                    || self.switch_thread_with_draft(resolved_idx);
+                                if opened {
+                                    self.unread_counts.remove(&thread_id);
+                                    self.reaction_unread_counts.remove(&thread_id);
+                                    if let Some(t) = self.threads.get_mut(resolved_idx) {
+                                        if (is_group || t.name.contains("Cloud của tôi"))
+                                            && t.messages.is_empty()
+                                        {
+                                            if let Some(tx) = WORKER_TX.get() {
+                                                let _ = tx.send(WorkerCmd::LoadGroupHistory {
+                                                    group_id: thread_id,
+                                                    is_group,
+                                                    have: 0,
+                                                    user_initiated: false,
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -10690,8 +10692,7 @@ impl ZaloGuiApp {
                 self.show_toast("Đã lưu ghi chú");
             }
         }
-        if let Some((idx, mid)) = jump_to {
-            self.switch_thread_with_draft(idx);
+        if let Some((idx, mid)) = jump_to.filter(|(idx, _)| self.switch_thread_with_draft(*idx)) {
             self.filter_starred_only = false;
             self.in_chat_search_open = false;
             self.in_chat_search_query.clear();

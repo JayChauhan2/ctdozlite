@@ -43,16 +43,17 @@ pub(crate) mod worker;
 pub(crate) mod workspace;
 
 pub use attachments::{decode_full_preview_image, MAX_PREVIEW_EDGE};
+pub use worker::decode_image_with_fallback;
 pub use workspace::{
     compute_chat_folder_entry_layout, extract_active_mention_query,
-    filter_quick_message_candidates, insert_newline_replacing_selection,
+    filter_quick_message_candidates, format_sidebar_time, insert_newline_replacing_selection,
     insert_text_replacing_selection, is_active_mention_already_committed,
-    is_quick_messages_composer_enabled,
+    is_quick_messages_composer_enabled, is_row_near_viewport,
     is_rtf_toggle_hotkey_pressed, is_screenshot_hotkey_pressed, merge_sidebar_search_hits,
     message_matches_raw_query, message_matches_search_query, render_chat_stream_frame,
     render_clamped_centered_banner, replace_active_mention_in_text, resolve_avatar_wallpaper_key,
-    sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang, ChatFolderEntryLayout,
-    ChatStreamFrameOpts, SidebarSearchHit,
+    sanitize_sidebar_preview_text, sanitize_sidebar_preview_text_for_lang,
+    ChatFolderEntryLayout, ChatStreamFrameOpts, SidebarSearchHit, CHAT_MEDIA_PREFETCH_MARGIN_PX,
 };
 pub use stickers::{
     is_gif_search_tab_visible, resolve_picker_gif_tab_active, search_gif_catalog,
@@ -1859,6 +1860,11 @@ pub enum GuiEvent {
         group_id: String,
         result: Result<Vec<crate::poll::PollDetail>, String>,
     },
+    /// Outcome of `WorkerCmd::SendSeen` when both attempts failed, so `last_sent_seen` can retry (#433).
+    SendSeenFailed {
+        thread_id: String,
+        gmi: String,
+    },
     /// Server-side pinned board items for one conversation.
     BoardPinsUpdated {
         epoch: u64,
@@ -3593,6 +3599,15 @@ pub(super) struct PendingMessageAction {
     pub expires_at_ui_time: f64,
 }
 
+/// Pending confirmation payload before unpinning a message in a 1-1 or group chat (#434).
+pub(super) struct PendingUnpinAction {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub msg: crate::chat::ChatMessage,
+    pub topic_id: String,
+    pub preview: String,
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -3792,10 +3807,12 @@ pub struct ZaloGuiApp {
     screenshot_attach_thread: Option<String>,
     /// Dual-format clipboard payload waiting for user choice when `excel_paste_mode == "ask"` (#401).
     pending_excel_paste: Option<PendingExcelPaste>,
+    /// Confirmation modal state before unpinning a pinned message (#434).
+    pending_unpin_confirm: Option<PendingUnpinAction>,
     unread_counts: HashMap<String, usize>,
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
-    notified_msg_ids: HashSet<String>,
+    notified_msg_ids: crate::mem_compact::BoundedIdSet,
     /// Last message ID (`gmi`) sent via `seenv2` per thread to avoid duplicate read-receipt calls.
     last_sent_seen: HashMap<String, String>,
     /// True only after the user explicitly interacts with the active chat while the window is foreground.
@@ -4693,7 +4710,7 @@ impl ZaloGuiApp {
             sticker_dock_scroll_delta: 0.0,
             sticker_picker_last_rect: None,
             sticker_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(24 * 1024 * 1024),
+            texture_lru: crate::media_resources::ResourceLru::new(TEXTURE_LRU_BUDGET_BYTES),
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
@@ -4744,9 +4761,10 @@ impl ZaloGuiApp {
             thread_id_renames: HashMap::new(),
             screenshot_attach_thread: None,
             pending_excel_paste: None,
+            pending_unpin_confirm: None,
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
-            notified_msg_ids: HashSet::new(),
+            notified_msg_ids: crate::mem_compact::BoundedIdSet::new(8192),
             last_sent_seen: HashMap::new(),
             user_engaged_active_thread: false,
             was_foreground_for_active_ping: false,
@@ -5379,15 +5397,38 @@ pub(super) fn install_uploaded_texture<T>(
     );
 }
 
+/// GPU texture LRU budget in bytes (64 MB) so viewing a single HD image (~16 MB RGBA)
+/// does not evict nearby group thumbnails (#432).
+pub const TEXTURE_LRU_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
 thread_local! {
     static FRAME_TOUCHED_TEXTURES: std::cell::RefCell<HashSet<String>> =
         std::cell::RefCell::new(HashSet::new());
+    static MEDIA_FETCH_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BACKUP_MEDIA_SCOPE: std::cell::RefCell<std::sync::Arc<BackupMediaScope>> =
         std::cell::RefCell::new(std::sync::Arc::new(BackupMediaScope {
             account_id: String::new(),
             generation: 0,
             retired: Default::default(),
         }));
+}
+
+/// Temporarily allow or suppress background media fetch queueing for the current UI thread
+/// scope (used to skip off-screen rows in long chat streams, #432).
+pub(crate) fn with_media_fetch_allowed<R>(allowed: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MEDIA_FETCH_SUPPRESSED.with(|c| c.set(self.0));
+        }
+    }
+    let prev = MEDIA_FETCH_SUPPRESSED.with(|c| c.replace(!allowed));
+    let _guard = Reset(prev);
+    f()
+}
+
+fn is_media_fetch_allowed() -> bool {
+    MEDIA_FETCH_SUPPRESSED.with(|c| !c.get())
 }
 
 pub(crate) fn mark_texture_used(key: &str) {
@@ -5548,7 +5589,7 @@ pub(crate) fn queue_sticker_fetch(
         mark_texture_used(&key);
         return;
     }
-    if url.is_empty() {
+    if url.is_empty() || !is_media_fetch_allowed() {
         return;
     }
     let cmd = if let Some(media_id) = url.strip_prefix("backup-media:") {
@@ -6682,7 +6723,7 @@ impl ZaloGuiApp {
         if self.doc_viewer.is_none() {
             self.doc_viewer_textures = None;
         }
-        crate::mem_compact::cap_hash_set(&mut self.notified_msg_ids, 2048);
+        self.notified_msg_ids.trim_to(2048);
         crate::zproto_host::release_compiled_cache();
         crate::mem_compact::trim_process_memory(false);
     }
@@ -6936,6 +6977,21 @@ impl ZaloGuiApp {
                 refresh_active_board = true;
             }
 
+            let was_disbanded = self.threads[tidx].presentation.group_exit_reason
+                == Some(crate::chat::GroupExitReason::Disbanded);
+            if crate::chat::apply_group_exit_reason_for_event(
+                &mut self.threads[tidx].presentation,
+                &ev,
+                &my_uid,
+            ) {
+                threads_changed = true;
+            }
+            if was_disbanded
+                && crate::chat::classify_self_group_exit_reason(&ev, &my_uid).is_some()
+            {
+                continue;
+            }
+
             let Some(notice_text) =
                 crate::chat::format_group_control_event_notice(&ev, &my_uid, &names)
             else {
@@ -6951,7 +7007,13 @@ impl ZaloGuiApp {
             let msg_id = crate::chat::group_control_event_msg_id(&ev_for_id);
 
             let t = &mut self.threads[tidx];
-            if t.messages.iter().any(|m| m.id == msg_id) {
+            let is_disband = crate::chat::is_group_disband_event(&ev);
+            if t.messages.iter().any(|m| {
+                m.id == msg_id
+                    || (is_disband
+                        && m.kind == crate::message_model::MessageKind::System
+                        && m.text == notice_text)
+            }) {
                 continue;
             }
             let mut msg = ChatMessage {
@@ -7224,6 +7286,7 @@ impl ZaloGuiApp {
         self.app_locked = true;
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
+        self.pending_unpin_confirm = None;
         crate::os_notify::set_app_lock_state(
             true,
             self.app_lock_config.hide_notifications_when_locked,
@@ -7549,6 +7612,7 @@ impl ZaloGuiApp {
         let prev_uin = self.user_uin.clone();
         self.invalidate_screenshot_capture();
         self.clear_pending_attachments();
+        self.pending_unpin_confirm = None;
         self.reset_backup_ui();
         self.phone_sync_progress = 0.0;
         self.phone_sync_status.clear();
@@ -7733,6 +7797,7 @@ impl ZaloGuiApp {
                     }
                     if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
                         self.switch_thread_with_draft(idx);
+                        self.composer_focus_pending = true;
                         self.user_engaged_active_thread = true;
                         self.unread_counts.remove(&thread_id);
                         self.reaction_unread_counts.remove(&thread_id);
@@ -8699,7 +8764,18 @@ impl ZaloGuiApp {
                                     && !parked_live
                                 {
                                     if !parked {
-                                        let _ = advance_thread_read_point(existing);
+                                        if let Some(mid) = advance_thread_read_point(existing) {
+                                            enqueue_gui_db_write(
+                                                &self.user_uin,
+                                                self.active_account_epoch,
+                                                self.local_wipe_gen,
+                                                self.account_switch_in_flight,
+                                                worker::GuiDbWrite::SetThreadRead {
+                                                    thread_id: existing.id.clone(),
+                                                    last_msg_id: mid,
+                                                },
+                                            );
+                                        }
                                     }
                                 } else {
                                     let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
@@ -8725,9 +8801,6 @@ impl ZaloGuiApp {
                                         .collect()
                                     });
                                     if !fresh_unread_ids.is_empty() {
-                                        if self.notified_msg_ids.len() > 8192 {
-                                            self.notified_msg_ids.clear();
-                                        }
                                         if existing.id == active_tid
                                             && is_focused
                                             && self.user_engaged_active_thread
@@ -8760,11 +8833,17 @@ impl ZaloGuiApp {
                                                 }
                                             }
                                         } else {
+                                            let seen_opt =
+                                                existing.unread.last_seen_id.as_deref();
                                             let notify_items: Vec<(String, String, String, bool)> =
                                                 fresh_unread_ids
                                                     .into_iter()
                                                     .filter(|(mid, _, _, _)| {
-                                                        self.notified_msg_ids.insert(mid.clone())
+                                                        crate::mem_compact::should_notify_message_id(
+                                                            mid,
+                                                            seen_opt,
+                                                            &mut self.notified_msg_ids,
+                                                        )
                                                     })
                                                     .collect();
                                             let inc_cnt = notify_items.len();
@@ -9008,11 +9087,23 @@ impl ZaloGuiApp {
                                 }
                                 if seen.is_empty() && !parked_live {
                                     if !parked {
-                                        let _ = advance_thread_read_point(&mut nt);
+                                        if let Some(mid) = advance_thread_read_point(&mut nt) {
+                                            enqueue_gui_db_write(
+                                                &self.user_uin,
+                                                self.active_account_epoch,
+                                                self.local_wipe_gen,
+                                                self.account_switch_in_flight,
+                                                worker::GuiDbWrite::SetThreadRead {
+                                                    thread_id: nt.id.clone(),
+                                                    last_msg_id: mid,
+                                                },
+                                            );
+                                        }
                                     }
                                     self.threads.push(nt);
                                     continue;
                                 }
+                                let seen_opt = (!seen.is_empty()).then_some(seen);
                                 let unseen_items: Vec<(String, String, String, bool)> = nt
                                     .messages
                                     .iter()
@@ -9020,12 +9111,13 @@ impl ZaloGuiApp {
                                         !m.is_outgoing
                                             && m.kind != crate::message_model::MessageKind::System
                                             && m.unread_policy.counts_unread()
-                                            && (seen.is_empty()
-                                                || crate::unread::compare_ids(&m.id, seen)
-                                                    == Some(std::cmp::Ordering::Greater))
                                             && (!parked_live || !m.id.is_empty())
                                             && (m.id.is_empty()
-                                                || self.notified_msg_ids.insert(m.id.clone()))
+                                                || crate::mem_compact::should_notify_message_id(
+                                                    &m.id,
+                                                    seen_opt,
+                                                    &mut self.notified_msg_ids,
+                                                ))
                                     })
                                     .map(|m| {
                                         (
@@ -11495,6 +11587,15 @@ impl ZaloGuiApp {
                 GuiEvent::GroupEventsReceived { events, .. } => {
                     self.apply_group_control_events(events);
                 }
+                GuiEvent::SendSeenFailed { thread_id, gmi } => {
+                    if self
+                        .last_sent_seen
+                        .get(&thread_id)
+                        .is_some_and(|prev| prev == &gmi)
+                    {
+                        self.last_sent_seen.remove(&thread_id);
+                    }
+                }
                 GuiEvent::ArchivedChatStatusSynced {
                     uin,
                     activation_gen,
@@ -12714,6 +12815,7 @@ impl eframe::App for ZaloGuiApp {
         drop(self.windows_tray.take());
         #[cfg(not(windows))]
         self.settings.save();
+        worker::flush_storage_blocking();
         #[cfg(unix)]
         let _ = std::fs::remove_file(crate::single_instance::SOCKET_FILE);
         std::process::exit(0);
@@ -13151,6 +13253,7 @@ impl ZaloGuiApp {
             self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ui, &pal);
+            self.render_unpin_confirm_modal(ctx, &pal);
         }
 
         // Auto-notification modal for new GitHub Releases (works on both Login & Chat screens)

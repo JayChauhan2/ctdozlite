@@ -862,18 +862,45 @@ pub(super) fn read_clipboard_image_to_png(
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        // Wayland (`wl-paste --type image/png`) or X11 (`xclip -selection clipboard -t image/png -o`)
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "image/png", "-o"][..],
-            ),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() && out.stdout.len() > 8 {
-                    if let Ok(dyn_img) = image::load_from_memory(&out.stdout) {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline", "--type", "image/png"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                32 * 1024 * 1024,
+            ) {
+                if out.len() > 8 {
+                    if let Ok(dyn_img) = image::load_from_memory(&out) {
                         return finalize_clipboard_rgba_image(dyn_img.to_rgba8());
+                    }
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_image(&targets) {
+                let mut img_cmd = std::process::Command::new("xclip");
+                img_cmd.args(["-selection", "clipboard", "-t", "image/png", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut img_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    32 * 1024 * 1024,
+                ) {
+                    if out.len() > 8 {
+                        if let Ok(dyn_img) = image::load_from_memory(&out) {
+                            return finalize_clipboard_rgba_image(dyn_img.to_rgba8());
+                        }
                     }
                 }
             }
@@ -1021,13 +1048,41 @@ pub(super) fn read_clipboard_text() -> Option<String> {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        for (prog, args) in [
-            ("wl-paste", &["--no-newline"][..]),
-            ("xclip", &["-selection", "clipboard", "-o"][..]),
-        ] {
-            if let Ok(out) = std::process::Command::new(prog).args(args).output() {
-                if out.status.success() {
-                    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if has_wayland {
+            let mut cmd = std::process::Command::new("wl-paste");
+            cmd.args(["--no-newline"]);
+            if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                &mut cmd,
+                None,
+                crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                4 * 1024 * 1024,
+            ) {
+                let text = String::from_utf8_lossy(&out).into_owned();
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        let mut targets_cmd = std::process::Command::new("xclip");
+        targets_cmd.args(["-selection", "clipboard", "-o", "-t", "TARGETS"]);
+        if let Ok(targets_bytes) = crate::clipboard_dib::run_clipboard_command_bounded(
+            &mut targets_cmd,
+            None,
+            crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+            64 * 1024,
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if crate::clipboard_dib::x11_targets_advertise_text(&targets) {
+                let mut text_cmd = std::process::Command::new("xclip");
+                text_cmd.args(["-selection", "clipboard", "-o"]);
+                if let Ok(out) = crate::clipboard_dib::run_clipboard_command_bounded(
+                    &mut text_cmd,
+                    None,
+                    crate::clipboard_dib::CLIPBOARD_CMD_TIMEOUT,
+                    4 * 1024 * 1024,
+                ) {
+                    let text = String::from_utf8_lossy(&out).into_owned();
                     if !text.trim().is_empty() {
                         return Some(text);
                     }
@@ -7217,6 +7272,7 @@ pub(super) fn render_chat_bubble(
                                 pal,
                                 true,
                                 content_width,
+                                lang,
                                 quoted_target,
                                 Some(sticker_textures),
                                 Some(loading_stickers),
@@ -7462,6 +7518,7 @@ pub(super) fn render_chat_bubble(
                                 pal,
                                 false,
                                 content_width,
+                                lang,
                                 quoted_target,
                                 Some(sticker_textures),
                                 Some(loading_stickers),
@@ -8743,6 +8800,7 @@ pub(super) fn render_quote_block_with_media(
     pal: &ThemePalette,
     outgoing: bool,
     max_w: f32,
+    lang: UiLang,
     quoted_target: Option<&ChatMessage>,
     sticker_textures: Option<&HashMap<String, TextureHandle>>,
     mut loading_stickers: Option<&mut HashSet<String>>,
@@ -8857,37 +8915,55 @@ pub(super) fn render_quote_block_with_media(
                         .as_deref()
                         .filter(|sn| is_displayable_sender_name(sn))
                         .unwrap_or("Tin nhắn trích dẫn");
-                    ui.label(RichText::new(who).color(bar_col).size(11.5).strong());
+                    ui.add(
+                        egui::Label::new(RichText::new(who).color(bar_col).size(11.5).strong())
+                            .selectable(false),
+                    );
                     ui.add(
                         egui::Label::new(
                             RichText::new(truncate_chars(&qv.text, 84))
                                 .color(meta_col)
                                 .size(12.0),
                         )
-                        .wrap(),
+                        .wrap()
+                        .selectable(false),
                     );
                 });
             });
         });
     let reference = crate::message_navigation::message_reply_reference(msg);
-    let (clicked, hovered_quote) = ui.ctx().input(|i| {
-        let pos = i.pointer.hover_pos().or(i.pointer.interact_pos());
-        let inside = pos.is_some_and(|p| frame.response.rect.contains(p));
-        let clean_click = inside
-            && i.pointer.button_clicked(egui::PointerButton::Primary)
-            && !i.pointer.is_decidedly_dragging();
-        (clean_click, inside)
-    });
-    let has_text_selection = ui
-        .ctx()
-        .plugin_opt::<egui::text_selection::LabelSelectionState>()
-        .is_some_and(|p| p.lock().has_selection());
-    let clicked = clicked && !has_text_selection;
-    if hovered_quote && !has_text_selection {
-        frame.response.on_hover_text("Bấm để đi tới tin nhắn gốc đã tải");
+    let tooltip = match lang {
+        UiLang::Vi => "Bấm để đi tới tin nhắn gốc",
+        UiLang::En => "Click to jump to original message",
+    };
+    let resp = ui
+        .interact(
+            frame.response.rect,
+            ui.id().with(("quote_click", &msg.id, msg.ts)),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            frame.response.rect,
+            CornerRadius::same(8),
+            if pal.is_dark {
+                Color32::from_white_alpha(14)
+            } else {
+                pal.primary.linear_multiply(0.08)
+            },
+        );
+        ui.painter().rect_stroke(
+            frame.response.rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0_f32, bar_col.linear_multiply(0.65)),
+            egui::StrokeKind::Inside,
+        );
     }
     ui.add_space(5.0);
-    clicked.then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
+    resp.clicked()
+        .then(|| BubbleAction::JumpToQuoted(reference.unwrap_or_default()))
 }
 
 pub(super) fn render_hover_reaction_bar(

@@ -5,6 +5,23 @@ Xem thêm quy ước tại [ADR 0003 — Chính sách Changelog & Release Notes]
 
 ## [Unreleased]
 
+## [0.2.1-beta3] - 2026-12-28
+
+> **Bản thử nghiệm `v0.2.1-beta3`:** Hoàn tất toàn bộ các bản vá hẹn giờ & nhắc hẹn, chế độ dán bảng tính Excel (`image`/`text`/`ask`), nối đầy đủ 3 tùy chọn Cài đặt (hình nền avatar, tin nhắn nhanh `/`, tìm GIF), bản dịch giao diện tiếng Anh, sửa lỗi chỉnh sửa/thu hồi tin nhắn và xử lý cắt khung soạn tin khi mở thanh thông tin bên phải.
+
+### Sửa lỗi & Cải thiện
+
+- **Hẹn giờ gửi tin nhắn & Nhắc hẹn (`#386`, `#388`, `#393`, `#394`, [PR #411](https://github.com/ctdoteam1110/ctdozlite/pull/411), [PR #417](https://github.com/ctdoteam1110/ctdozlite/pull/417), [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):**
+  - Tách tin hẹn giờ gửi thất bại khỏi banner `Tiếp theo:`; nút **Gửi ngay** chiếm quyền nguyên tử (`sending`) thay vì xóa trước khi gửi để giữ nguyên hàng và cho phép thử lại khi mất mạng.
+  - Sửa nút chọn nhanh `Mai 08:00` luôn trỏ đúng 08:00 ngày mai, cập nhật nhãn `Tối nay 18:00` theo ngày thực tế, và giữ thông báo lỗi định dạng giờ trong bộ chọn nhắc hẹn.
+  - Tách nháp tin hẹn giờ khỏi ô soạn tin chính và hiển thị đúng người nhận khi sửa lịch hẹn.
+  - Nhắc hẹn đến hạn không còn tự xóa bản ghi (`notified_at`), bổ sung nút hoãn `Nhắc +15p` và giữ đích nhảy tới tin nhắn chưa tải.
+- **Chế độ dán nội dung từ Excel (`#401`, [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):** Tôn trọng đầy đủ `excel_paste_mode` (`image` / `text` / `ask`) khi clipboard chứa đồng thời văn bản và ảnh bitmap, kèm modal **"Dán nội dung Excel"** hiển thị số dòng văn bản & kích thước ảnh.
+- **Nối 3 tùy chọn trong Cài đặt (`#403`, [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):** Hoạt động thực tế cho `use_avatar_as_wallpaper`, `quick_messages_enabled` (nút `/` + gợi ý tin nhắn nhanh), và `enable_gif_search` (tab `GIF` + danh mục tìm kiếm trong bảng nhãn dán).
+- **Bản địa hóa giao diện tiếng Anh (`#407`, [PR #418](https://github.com/ctdoteam1110/ctdozlite/pull/418)):** Mở rộng dịch `UiLang::En` cho thanh bên, trạng thái hoạt động, tiêu đề hội thoại, banner, trạng thái đã nhận/đã xem và thanh thông tin bên phải.
+- **Bảo vệ nội dung khi sửa tin nhắn (`#389`, [PR #416](https://github.com/ctdoteam1110/ctdozlite/pull/416)):** Dừng gửi tin thay thế và giữ lại tin gốc + nội dung đang sửa nếu thu hồi tin cũ thất bại.
+- **Sửa lỗi hiển thị UI (`#414`, [PR #415](https://github.com/ctdoteam1110/ctdozlite/pull/415), `dcbcdf6`):** Giới hạn chiều rộng modal chi tiết bình chọn & xuống dòng thẻ người bầu, sửa cắt tab thanh bên, tự cuộn đầu danh sách khi tìm kiếm, dự phòng chiều cao khi thanh icon soạn tin xuống dòng (lúc mở thanh thông tin bên phải) và thêm khoảng cách cho nhãn vai trò nhóm (`Trưởng nhóm` / `Phó nhóm`).
+
 ## [0.2.1-beta2] - 2026-12-27
 
 > **Bản thử nghiệm `v0.2.1-beta2`:** Tổng hợp các bản vá tìm kiếm FTS5 (`from:` & chống rơi kết quả trùng nội dung khác hội thoại), lịch sử sửa tin nhắn, phím tắt khung soạn thảo, modal Thư mục chat mới đồng bộ giao diện, danh sách Đã lưu, xem ảnh/CSV, tối ưu RAM Linux và thêm `martllm`.

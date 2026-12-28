@@ -1248,6 +1248,10 @@ pub enum WorkerCmd {
     SendSeen {
         target: crate::chat::SeenReceiptTarget,
     },
+    /// Flush queued SQLite writes before process exit (#433).
+    FlushStorage {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
     SendActivePing {
         status: u8,
     },
@@ -1261,6 +1265,18 @@ static BACKUP_RUNNING: std::sync::atomic::AtomicBool =
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
+
+/// Flush all queued background SQLite writes before process exit, bounded by a short timeout (#433).
+pub(super) fn flush_storage_blocking() -> bool {
+    let Some(wtx) = WORKER_TX.get() else {
+        return false;
+    };
+    let (reply, answer) = std::sync::mpsc::sync_channel(1);
+    if wtx.send(WorkerCmd::FlushStorage { reply }).is_err() {
+        return false;
+    }
+    answer.recv_timeout(Duration::from_secs(3)).is_ok()
+}
 
 /// The proxy applied to the live session (`Some(None)` = direct), asked from the worker.
 /// `None` when the worker does not answer in time: the caller must then not connect at all.
@@ -4242,6 +4258,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 op,
                             });
                         }
+                        WorkerCmd::FlushStorage { reply } => {
+                            if let Err(err) = flush_storage_writer(&persist_tx).await {
+                                crate::logger::log_error("storage::exit_flush", err);
+                            }
+                            let _ = reply.send(());
+                        }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
@@ -5224,6 +5246,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                         ex.avatar = gt.avatar;
                                                                     }
                                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                                    ex.presentation.group_exit_reason = None;
+                                                                    ex.presentation.group_membership_active = true;
                                                                     ex.is_group = true;
                                                                 } else {
                                                                     list.push(gt);
@@ -5541,6 +5565,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         ex.avatar = gt.avatar;
                                                     }
                                                     ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                    ex.presentation.group_exit_reason = None;
+                                                    ex.presentation.group_membership_active = true;
                                                     ex.is_group = true;
                                                 } else {
                                                     list.push(gt);
@@ -8035,12 +8061,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             crate::logger::log_sync("image preview decode failed");
                                         }
                                         if !from_network {
-                                            // Corrupt cache entry: drop it so the next request refetches.
                                             let _ = std::fs::remove_file(&cache_path);
                                         }
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                             key,
-                                            permanent: false,
+                                            permanent: from_network,
                                         });
                                         ctx_clone.request_repaint();
                                         return;
@@ -9139,6 +9164,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                                 ex.avatar = gt.avatar;
                                                             }
                                                             ex.presentation.posting_restricted = gt.presentation.posting_restricted;
+                                                            ex.presentation.group_exit_reason = None;
+                                                            ex.presentation.group_membership_active = true;
                                                             ex.is_group = true;
                                                         } else {
                                                             list.push(gt);
@@ -10343,9 +10370,35 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::SendSeen { target } => {
                             let session_clone = session.clone();
+                            let gui_tx_seen = gui_tx.clone();
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
-                                let _ = crate::chat::send_seen_v2_target(&s, &target).await;
+                                let final_err = match crate::chat::send_seen_v2_target(&s, &target).await {
+                                    Ok(_) => None,
+                                    Err(err1) => {
+                                        crate::logger::log_sync(&format!(
+                                            "seenv2 retry tid={} is_group={}: {}",
+                                            crate::session::redact_secret(&target.thread_id),
+                                            target.is_group,
+                                            crate::session::redact_urls_in_text(&err1.to_string()),
+                                        ));
+                                        tokio::time::sleep(Duration::from_millis(400)).await;
+                                        let s2 = session_clone.lock().await.clone();
+                                        crate::chat::send_seen_v2_target(&s2, &target).await.err()
+                                    }
+                                };
+                                if let Some(err) = final_err {
+                                    crate::logger::log_sync(&format!(
+                                        "seenv2 failed tid={} is_group={}: {}",
+                                        crate::session::redact_secret(&target.thread_id),
+                                        target.is_group,
+                                        crate::session::redact_urls_in_text(&err.to_string()),
+                                    ));
+                                    let _ = gui_tx_seen.send(GuiEvent::SendSeenFailed {
+                                        thread_id: target.thread_id,
+                                        gmi: target.gmi,
+                                    });
+                                }
                             });
                         }
                         WorkerCmd::SendActivePing { status } => {
@@ -11117,6 +11170,8 @@ fn describe_preview_download_error(err: &reqwest::Error, phase: &str) -> String 
         format!("{phase}: hết thời gian chờ kết nối")
     } else if err.is_connect() {
         format!("{phase}: không thể kết nối máy chủ")
+    } else if err.is_redirect() {
+        format!("{phase}: máy chủ chuyển hướng vòng lặp hoặc tới địa chỉ không hợp lệ")
     } else if let Some(code) = err.status() {
         format!("{phase}: máy chủ trả về mã HTTP {code}")
     } else {
@@ -11172,10 +11227,55 @@ pub(crate) fn target_decode_max_dim(key: &str) -> u32 {
 /// Extract the first video frame via the system `ffmpeg` into a downscaled RGBA thumbnail.
 /// Called on a blocking thread; returns `None` on any failure (no ffmpeg, bad bytes,
 /// decode error) so the caller can keep the fallback card.
+/// Decode a JPEG XL (`.jxl`) image in pure Rust via `jxl-oxide` with bounded memory and pixels.
+fn decode_jxl_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    const MAX_JXL_PIXELS: u64 = 16_000_000;
+    let tracker = jxl_oxide::AllocTracker::with_limit(128 * 1024 * 1024);
+    let decoder = jxl_oxide::JxlImage::builder()
+        .alloc_tracker(tracker)
+        .read(std::io::Cursor::new(bytes))
+        .ok()?;
+    let (width, height) = (decoder.width(), decoder.height());
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_JXL_PIXELS {
+        return None;
+    }
+    let render = decoder.render_frame(0).ok()?;
+    let mut stream = render.stream();
+    let (width, height, channels) = (stream.width(), stream.height(), stream.channels() as usize);
+    if !(1..=4).contains(&channels) || u64::from(width) * u64::from(height) > MAX_JXL_PIXELS {
+        return None;
+    }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(channels)?;
+    let mut pixels = vec![0u8; pixel_bytes];
+    if stream.write_to_buffer(&mut pixels) != pixels.len() {
+        return None;
+    }
+    let rgba_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let mut rgba = Vec::with_capacity(rgba_bytes);
+    for pixel in pixels.chunks_exact(channels) {
+        match channels {
+            1 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]),
+            2 => rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]),
+            3 => rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]),
+            4 => rgba.extend_from_slice(pixel),
+            _ => return None,
+        }
+    }
+    image::RgbaImage::from_raw(width, height, rgba).map(image::DynamicImage::ImageRgba8)
+}
+
+/// Returns `true` when `bytes` begins with a JPEG XL bare codestream or ISO BMFF container header.
+fn is_jxl_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(&[0, 0, 0, 12, b'J', b'X', b'L', b' ', 13, 10, 135, 10])
+}
+
 /// Decode an image in memory using `image::load_from_memory` (PNG/JPEG/GIF/WebP/BMP/ICO/TIFF/QOI/PNM),
-/// then extension-hinted `load_from_memory_with_format` (e.g. TGA), falling back to `ffmpeg` pipe
-/// transcoding (e.g. AVIF/HEIC/JXL) when available.
-fn decode_image_with_fallback(
+/// then pure-Rust `jxl-oxide` for JPEG XL payloads, then extension-hinted `load_from_memory_with_format`
+/// (e.g. TGA), falling back to `ffmpeg` pipe transcoding (e.g. AVIF/HEIC) when available.
+pub fn decode_image_with_fallback(
     bytes: &[u8],
     hint_url_or_path: &str,
 ) -> Option<(image::DynamicImage, Option<Vec<u8>>)> {
@@ -11186,10 +11286,15 @@ fn decode_image_with_fallback(
         .split(['?', '#'])
         .next()
         .unwrap_or(hint_url_or_path);
-    if let Some(ext) = std::path::Path::new(clean_hint)
+    let hint_ext = std::path::Path::new(clean_hint)
         .extension()
-        .and_then(|e| e.to_str())
-    {
+        .and_then(|e| e.to_str());
+    if is_jxl_magic(bytes) || hint_ext.is_some_and(|e| e.eq_ignore_ascii_case("jxl")) {
+        if let Some(img) = decode_jxl_image(bytes) {
+            return Some((img, None));
+        }
+    }
+    if let Some(ext) = hint_ext {
         if let Some(fmt) = image::ImageFormat::from_extension(ext) {
             if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) {
                 return Some((img, None));

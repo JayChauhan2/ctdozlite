@@ -182,7 +182,7 @@ fn issue421_sidebar_click_and_notification_focus_composer_without_stealing_in_sw
     );
 
     let switch_start = gui_src
-        .find("pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) {")
+        .find("pub(super) fn switch_thread_with_draft(&mut self, new_index: usize) -> bool {")
         .expect("switch_thread_with_draft must exist in src/gui.rs");
     let switch_end = gui_src[switch_start..]
         .find("pub(crate) fn compact_session_memory")

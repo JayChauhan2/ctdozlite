@@ -3715,8 +3715,10 @@ impl ZaloGuiApp {
                         });
                     } else {
                         let switched_thread = self.selected_thread_index != resolved_idx;
-                        let opened =
-                            !switched_thread || self.switch_thread_with_draft(resolved_idx);
+                        let mut opened = true;
+                        if switched_thread {
+                            opened = self.switch_thread_with_draft(resolved_idx);
+                        }
                         if opened {
                             self.composer_focus_pending = true;
                             self.user_engaged_active_thread = true;

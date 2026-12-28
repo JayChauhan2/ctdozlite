@@ -11695,7 +11695,11 @@ impl ZaloGuiApp {
                                 #[cfg(not(target_os = "windows"))]
                                 if let Some(tx) = WORKER_TX.get() {
                                     let thread_id = self.composer_thread_id();
-                                    let _ = tx.send(WorkerCmd::TriggerScreenshot { thread_id });
+                                    let generation = self.screenshot_capture_gen;
+                                    let _ = tx.send(WorkerCmd::TriggerScreenshot {
+                                        thread_id,
+                                        generation,
+                                    });
                                     self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                 }
                             }
@@ -12624,7 +12628,11 @@ impl ZaloGuiApp {
                                     #[cfg(not(target_os = "windows"))]
                                     if let Some(tx) = WORKER_TX.get() {
                                         let thread_id = self.composer_thread_id();
-                                        let _ = tx.send(WorkerCmd::TriggerScreenshot { thread_id });
+                                        let generation = self.screenshot_capture_gen;
+                                        let _ = tx.send(WorkerCmd::TriggerScreenshot {
+                                            thread_id,
+                                            generation,
+                                        });
                                         self.show_toast("Đang bật chế độ chụp màn hình… Kéo chuột để chọn vùng cần chụp");
                                     }
                                 }
@@ -14155,7 +14163,36 @@ impl ZaloGuiApp {
                         .collect();
                     if let Some(next) = voice_switch_index(&ids, &dest) {
                         self.cancel_voice_recording();
-                        self.switch_thread_with_draft(next);
+                        if self.switch_thread_with_draft(next) {
+                            if let Some((tid, is_group, current_len)) =
+                                self.threads.get(self.selected_thread_index).map(|thread| {
+                                    (thread.id.clone(), thread.is_group, thread.messages.len())
+                                })
+                            {
+                                let needs_history = crate::history_sync::should_auto_hydrate_thread(
+                                    true,
+                                    current_len,
+                                    self.hydrated_threads.contains(&tid)
+                                        || self.hydrating_threads.contains(&tid),
+                                    self.history_reached_start.contains(&tid),
+                                );
+                                if needs_history {
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        if tx
+                                            .send(WorkerCmd::LoadGroupHistory {
+                                                group_id: tid.clone(),
+                                                is_group,
+                                                have: current_len,
+                                                user_initiated: false,
+                                            })
+                                            .is_ok()
+                                        {
+                                            self.hydrating_threads.insert(tid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

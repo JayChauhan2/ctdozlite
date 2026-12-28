@@ -879,7 +879,7 @@ pub enum WorkerCmd {
         caption: String,
         original_hd: bool,
     },
-    TriggerScreenshot { thread_id: String },
+    TriggerScreenshot { thread_id: String, generation: u64 },
     SendVoice {
         to_id: String,
         is_group: bool,
@@ -8574,11 +8574,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::TriggerScreenshot { thread_id } => {
+                        WorkerCmd::TriggerScreenshot {
+                            thread_id,
+                            generation,
+                        } => {
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::task::spawn_blocking(move || {
-                                capture_screen_interactive(gui_tx_clone, ctx_clone, thread_id);
+                                capture_screen_interactive(
+                                    gui_tx_clone,
+                                    ctx_clone,
+                                    thread_id,
+                                    generation,
+                                );
                             });
                         }
                         WorkerCmd::SendVoice {
@@ -11357,10 +11365,11 @@ pub(crate) fn capture_screen_interactive(
     gui_tx: crate::gui::GuiTx,
     ctx: egui::Context,
     thread_id: String,
+    generation: u64,
 ) {
     #[cfg(target_os = "windows")]
     {
-        let _ = &thread_id;
+        let _ = (&thread_id, generation);
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Command", "Start-Process ms-screenclip:"])
@@ -11374,8 +11383,13 @@ pub(crate) fn capture_screen_interactive(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let now = crate::login::unix_now();
-        let temp_path = std::env::temp_dir().join(format!("ctdozlite_screenshot_{now}.png"));
+        static SCREENSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SCREENSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = std::env::temp_dir().join(format!(
+            "ctdozlite_screenshot_{}_{}.png",
+            std::process::id(),
+            seq
+        ));
 
         #[cfg(target_os = "macos")]
         let status = std::process::Command::new("/usr/sbin/screencapture")
@@ -11419,6 +11433,7 @@ pub(crate) fn capture_screen_interactive(
                                     let _ = std::fs::remove_file(&temp_path);
                                     let _ = gui_tx.send(crate::gui::GuiEvent::ScreenshotCaptured {
                                         thread_id,
+                                        generation,
                                         path: final_path,
                                         width: w,
                                         height: h,

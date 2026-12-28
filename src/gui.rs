@@ -1669,6 +1669,7 @@ pub enum GuiEvent {
     },
     ScreenshotCaptured {
         thread_id: String,
+        generation: u64,
         path: std::path::PathBuf,
         width: u32,
         height: u32,
@@ -3806,6 +3807,8 @@ pub struct ZaloGuiApp {
     thread_id_renames: HashMap<String, String>,
     /// Thread that should receive a screenshot still being captured.
     screenshot_attach_thread: Option<String>,
+    /// Bumped on lock, logout, and account changes so a capture that finishes later is dropped.
+    screenshot_capture_gen: u64,
     /// Dual-format clipboard payload waiting for user choice when `excel_paste_mode == "ask"` (#401).
     pending_excel_paste: Option<PendingExcelPaste>,
     /// Confirmation modal state before unpinning a pinned message (#434).
@@ -4761,6 +4764,7 @@ impl ZaloGuiApp {
             parked_attachments: HashMap::new(),
             thread_id_renames: HashMap::new(),
             screenshot_attach_thread: None,
+            screenshot_capture_gen: 0,
             pending_excel_paste: None,
             pending_unpin_confirm: None,
             unread_counts: HashMap::new(),
@@ -10464,12 +10468,15 @@ impl ZaloGuiApp {
                 },
                 GuiEvent::ScreenshotCaptured {
                     thread_id,
+                    generation,
                     path,
                     width,
                     height,
                     image,
                 } => {
-                    if let Some(origin) =
+                    if generation != self.screenshot_capture_gen {
+                        self.screenshot_attach_thread = None;
+                    } else if let Some(origin) =
                         screenshot_attach_origin(Some(thread_id.as_str())).map(str::to_string)
                     {
                         self.screenshot_attach_thread = None;
@@ -15731,6 +15738,7 @@ impl ZaloGuiApp {
         self.screenshot_overlay = None;
         self.screenshot_helper_busy = false;
         self.screenshot_attach_thread = None;
+        self.screenshot_capture_gen = self.screenshot_capture_gen.wrapping_add(1);
         let _ = screenshot_overlay::take_hotkey_pressed();
         self.stop_screenshot_helper();
     }
